@@ -1,0 +1,6 @@
+{
+  "name": "AI Smart Trip Planner",
+  "description": "Your Journey, Your Plan, Your AI Travel Assistant — plan trips with Agentic AI, Google Maps Platform, MCP tools, and ElevenLabs voice.",
+  "requestFramePermissions": ["microphone", "geolocation"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
