@@ -736,6 +736,7 @@ interface ExploredState {
   hotels: PlaceItem[];
   restaurants: PlaceItem[];
   attractions: PlaceItem[];
+  errors?: Partial<Record<'hotels' | 'restaurants' | 'attractions', string>>;
 }
 
 export function MapWorkspace({
@@ -760,12 +761,20 @@ export function MapWorkspace({
   const [explored, setExplored] = useState<ExploredState | null>(null);
   const [isExploring, setIsExploring] = useState(false);
   const [exploreError, setExploreError] = useState<string | null>(null);
+  const [lastFailedQuery, setLastFailedQuery] = useState<string | null>(null);
+  const [mapAuthError, setMapAuthError] = useState(false);
   const [fitTick, setFitTick] = useState(0);
   const [showTripRoute, setShowTripRoute] = useState(false);
   const [isMapLocked, setIsMapLocked] = useState(true);
 
   const requestSeqRef = useRef(0);
   const autoLoadedRef = useRef(false);
+
+  useEffect(() => {
+    const onAuthError = () => setMapAuthError(true);
+    window.addEventListener('gmp-auth-error', onAuthError);
+    return () => window.removeEventListener('gmp-auth-error', onAuthError);
+  }, []);
 
   const effectiveSelectedId =
     selectedPlaceId !== undefined ? selectedPlaceId : localSelectedId;
@@ -802,9 +811,14 @@ export function MapWorkspace({
       const seq = ++requestSeqRef.current;
       setIsExploring(true);
       setExploreError(null);
+      setLastFailedQuery(null);
       setSearchInput(clean);
       setShowTripRoute(false);
       handleSelect(null);
+      // Clear stale results when switching to a different city so counts & pins never mismatch
+      setExplored((prev) =>
+        prev && prev.query.toLowerCase() === clean.toLowerCase() ? prev : null
+      );
 
       try {
         const res = await fetch('/api/destination/explore', {
@@ -812,14 +826,21 @@ export function MapWorkspace({
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ destination: clean }),
         });
-        const data = (await res.json()) as {
+        const text = await res.text();
+        let data: {
           destination?: PlaceItem;
           hotels?: PlaceItem[];
           restaurants?: PlaceItem[];
           attractions?: PlaceItem[];
+          errors?: Partial<Record<'hotels' | 'restaurants' | 'attractions', string>>;
           error?: string;
           quotaExceeded?: boolean;
-        };
+        } = {};
+        try {
+          data = JSON.parse(text);
+        } catch {
+          throw new Error(`Server returned an unexpected response (${res.status}).`);
+        }
 
         if (seq !== requestSeqRef.current) return;
 
@@ -827,7 +848,8 @@ export function MapWorkspace({
           if (res.status === 429 || data.quotaExceeded) {
             window.dispatchEvent(new CustomEvent('gmp-quota-exceeded'));
           }
-          setExploreError(data.error || `Could not load places for "${clean}".`);
+          setLastFailedQuery(clean);
+          setExploreError(data.error || `Could not load places for "${clean}". Please try again.`);
           return;
         }
 
@@ -837,12 +859,25 @@ export function MapWorkspace({
           hotels: data.hotels ?? [],
           restaurants: data.restaurants ?? [],
           attractions: data.attractions ?? [],
+          errors: data.errors,
         });
+        if (data.errors && Object.keys(data.errors).length > 0) {
+          const failedCats = Object.keys(data.errors).join(', ');
+          setLastFailedQuery(clean);
+          setExploreError(
+            `Some live categories (${failedCats}) could not be loaded for "${clean}". Please retry.`
+          );
+        }
         setIsMapLocked(true);
         setFitTick((t) => t + 1);
-      } catch {
+      } catch (err) {
         if (seq !== requestSeqRef.current) return;
-        setExploreError('Network error while searching destination. Please try again.');
+        setLastFailedQuery(clean);
+        setExploreError(
+          err instanceof Error && err.message
+            ? `Failed to search "${clean}": ${err.message}`
+            : 'Network error while searching destination. Please check your connection and try again.'
+        );
       } finally {
         if (seq === requestSeqRef.current) {
           setIsExploring(false);
@@ -1107,9 +1142,18 @@ export function MapWorkspace({
         {exploreError && (
           <div
             role="alert"
-            className="px-3 py-2 rounded-lg border border-red-300 dark:border-red-900/60 bg-red-50 dark:bg-red-950/30 text-xs text-red-700 dark:text-red-300"
+            className="px-3 py-2 rounded-lg border border-red-300 dark:border-red-900/60 bg-red-50 dark:bg-red-950/30 text-xs text-red-700 dark:text-red-300 flex items-center justify-between gap-3"
           >
-            {exploreError}
+            <span>{exploreError}</span>
+            {lastFailedQuery && !loading && (
+              <button
+                type="button"
+                onClick={() => void exploreCity(lastFailedQuery)}
+                className="px-2.5 py-1 rounded bg-[#FF0000] hover:bg-[#D90000] text-white font-semibold shrink-0 cursor-pointer"
+              >
+                Retry
+              </button>
+            )}
           </div>
         )}
       </div>
@@ -1269,6 +1313,15 @@ export function MapWorkspace({
             </div>
           )}
 
+          {mapAuthError && (
+            <div
+              role="alert"
+              className="absolute top-3 left-3 right-3 z-20 px-3.5 py-2.5 rounded-lg border border-amber-300 dark:border-amber-700/70 bg-amber-50/95 dark:bg-amber-950/90 text-xs text-amber-950 dark:text-amber-100 shadow-md"
+            >
+              Google Maps JavaScript API could not authorize this domain or quota was reached. Live hotels, restaurants, and Google Maps links remain available in the panel.
+            </div>
+          )}
+
           {loading && (
             <div className="absolute inset-0 bg-black/35 backdrop-blur-[1px] flex items-center justify-center pointer-events-none">
               <div className="px-4 py-2.5 rounded-lg bg-[#161616]/95 border border-[#303030] text-white text-xs font-medium inline-flex items-center gap-2 shadow-lg">
@@ -1321,12 +1374,33 @@ export function MapWorkspace({
               <div className="h-full flex flex-col items-center justify-center text-center p-6 text-neutral-500 dark:text-neutral-400">
                 <MapPin className="w-7 h-7 mb-2 text-neutral-400" />
                 <p className="text-sm font-medium text-neutral-800 dark:text-neutral-200">
-                  No places found
+                  {exploreError ||
+                  (activeFilter === 'hotels' && explored?.errors?.hotels) ||
+                  (activeFilter === 'restaurants' && explored?.errors?.restaurants) ||
+                  (activeFilter === 'attractions' && explored?.errors?.attractions)
+                    ? 'Unable to load places'
+                    : 'No places found'}
                 </p>
                 <p className="mt-1 text-xs">
-                  Search a city above or switch filters to explore nearby hotels, restaurants, and
-                  attractions.
+                  {activeFilter === 'hotels' && explored?.errors?.hotels
+                    ? explored.errors.hotels
+                    : activeFilter === 'restaurants' && explored?.errors?.restaurants
+                      ? explored.errors.restaurants
+                      : activeFilter === 'attractions' && explored?.errors?.attractions
+                        ? explored.errors.attractions
+                        : exploreError
+                          ? exploreError
+                          : 'Search a city above or switch filters to explore nearby hotels, restaurants, and attractions.'}
                 </p>
+                {(exploreError || (explored?.errors && Object.keys(explored.errors).length > 0)) && (
+                  <button
+                    type="button"
+                    onClick={() => void exploreCity(lastFailedQuery || searchInput || defaultDestination)}
+                    className="mt-3 px-3.5 py-1.5 rounded-md bg-[#FF0000] hover:bg-[#D90000] text-white text-xs font-semibold cursor-pointer"
+                  >
+                    Retry Search
+                  </button>
+                )}
               </div>
             ) : (
               filteredPlaces.map((place) => (

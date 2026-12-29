@@ -12,7 +12,7 @@ import {
   runTravelAgentChat,
 } from './server/travelAgent';
 import { getVoiceStatus, synthesizeSpeech, transcribeAudio, VoiceServiceError } from './server/voiceService';
-import { exploreDestination, isMapsConfigured, MapsApiError } from './server/googleMapsService';
+import { exploreDestination, getMapsApiKey, isMapsConfigured, MapsApiError } from './server/googleMapsService';
 import { findIndoorPlaces, getWeatherForecast, WeatherServiceError } from './server/weatherService';
 import { isGeminiConfigured, isRateLimitError } from './server/geminiClient';
 import { validateTripForm } from './src/utils/tripMath';
@@ -28,10 +28,29 @@ const app = express();
 app.set('trust proxy', 1);
 app.use(express.json({ limit: '10mb' }));
 
-// Security headers without breaking AI Studio iframe embedding
-app.use((_req, res, next) => {
+// Security & CORS headers without breaking AI Studio iframe embedding or published origins
+app.use((req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+
+  const origin = req.headers.origin;
+  if (origin && req.path.startsWith('/api/')) {
+    const allowedOrigin =
+      origin === process.env.APP_URL ||
+      /^https:\/\/[a-z0-9-]+\.[a-z0-9-]+\.run\.app$/i.test(origin) ||
+      /^https?:\/\/localhost(?::\d+)?$/i.test(origin) ||
+      /^https?:\/\/127\.0\.0\.1(?::\d+)?$/i.test(origin);
+    if (allowedOrigin) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Methods', 'GET,POST,OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type,Authorization');
+    }
+  }
+  if (req.method === 'OPTIONS' && req.path.startsWith('/api/')) {
+    res.sendStatus(204);
+    return;
+  }
   next();
 });
 
@@ -76,6 +95,19 @@ const ALLOWED_DIRECT_MCP_TOOLS = new Set([
   'generate_alternative_plan',
   'update_itinerary',
 ]);
+
+app.get('/api/config', (_req, res) => {
+  const browserKey = (
+    process.env.VITE_GOOGLE_MAPS_API_KEY ||
+    getMapsApiKey() ||
+    ''
+  ).trim();
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({
+    mapsConfigured: browserKey.length > 0,
+    mapsApiKey: browserKey,
+  });
+});
 
 app.get('/api/health', async (_req, res) => {
   try {
@@ -445,6 +477,11 @@ async function startServer() {
   // Initialize built-in MCP client/server eagerly
   getMcpClient().catch((err) => {
     console.error('Failed to initialize MCP client:', err);
+  });
+
+  // Never serve index.html for unmatched /api routes in either dev or production
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'API endpoint not found.' });
   });
 
   if (!isProduction) {

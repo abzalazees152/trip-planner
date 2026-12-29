@@ -51,7 +51,7 @@ import type {
 } from './types/trip';
 
 const THEME_KEY = 'ai_smart_trip_planner_theme';
-const MAPS_API_KEY = (import.meta.env.VITE_GOOGLE_MAPS_API_KEY || '').trim();
+const BUILD_TIME_MAPS_KEY = (import.meta.env.VITE_GOOGLE_MAPS_API_KEY || '').trim();
 
 function defaultDates() {
   const start = new Date();
@@ -107,6 +107,25 @@ export default function App() {
   const [actionError, setActionError] = useState<string | null>(null);
   const [voiceOpen, setVoiceOpen] = useState(false);
   const [userLocation, setUserLocation] = useState<{ lat: number; lng: number } | null>(null);
+  const [mapsApiKey, setMapsApiKey] = useState(BUILD_TIME_MAPS_KEY);
+
+  useEffect(() => {
+    if (BUILD_TIME_MAPS_KEY) return;
+    let cancelled = false;
+    fetch('/api/config')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((cfg: { mapsApiKey?: string } | null) => {
+        if (!cancelled && cfg?.mapsApiKey && cfg.mapsApiKey.trim()) {
+          setMapsApiKey(cfg.mapsApiKey.trim());
+        }
+      })
+      .catch(() => {
+        // Keep empty; MapWorkspace will show the clear configuration message
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const voice = useVoiceAssistant();
 
@@ -649,7 +668,7 @@ export default function App() {
             }}
             theme={theme}
             onToggleTheme={toggleTheme}
-            mapsAvailable={Boolean(MAPS_API_KEY)}
+            mapsAvailable={Boolean(mapsApiKey)}
             userName={resolvedProfile.displayName}
             plansCount={totalPlansMade}
             activeTrip={activeTrip}
@@ -668,7 +687,7 @@ export default function App() {
             initialData={formPreset}
             isGenerating={isGenerating}
             serverError={genError}
-            mapsEnabled={Boolean(MAPS_API_KEY)}
+            mapsEnabled={Boolean(mapsApiKey)}
             onSubmit={handleGenerateTrip}
             onGeolocationCaptured={setUserLocation}
           />
@@ -688,7 +707,7 @@ export default function App() {
             onRefreshCategory={handleRefreshCategory}
             loadingAction={loadingAction}
             actionError={actionError}
-            mapsApiKeyAvailable={Boolean(MAPS_API_KEY)}
+            mapsApiKeyAvailable={Boolean(mapsApiKey)}
             theme={theme}
             onRouteComputed={handleRouteComputed}
             onWeatherLoaded={handleWeatherLoaded}
@@ -857,17 +876,21 @@ export default function App() {
     </div>
   );
 
-  if (!MAPS_API_KEY) {
+  if (!mapsApiKey) {
     return <ErrorBoundary>{content}</ErrorBoundary>;
   }
 
   return (
     <ErrorBoundary>
       <APIProvider
-        apiKey={MAPS_API_KEY}
+        apiKey={mapsApiKey}
         libraries={['marker', 'places', 'routes']}
         language="en"
         region="IN"
+        onError={(err) => {
+          console.error('Google Maps APIProvider error:', err);
+          window.dispatchEvent(new CustomEvent('gmp-auth-error'));
+        }}
       >
         {content}
       </APIProvider>

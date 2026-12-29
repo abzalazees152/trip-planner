@@ -4,15 +4,49 @@ import {
   parseDurationStringSeconds,
   sanitizeExternalUrl,
 } from '../src/utils/tripMath';
+import {
+  filterAndMapNominatimPlaces,
+  hasForeignCountryHint,
+  pickBestNominatimResult,
+  pickBestOpenMeteoResult,
+  type NominatimGeoResult,
+  type NominatimPoiResult,
+  type OpenMeteoGeoResult,
+} from './placeFilters';
 
 const REQUEST_TIMEOUT_MS = 12_000;
+const NOMINATIM_ENDPOINT = 'https://nominatim.openstreetmap.org/search';
 const OVERPASS_ENDPOINTS = [
   'https://overpass-api.de/api/interpreter',
   'https://overpass.kumi.systems/api/interpreter',
 ];
 const OVERPASS_USER_AGENT = 'YatraSaathiAI/1.0 (https://yatrasaathi.local)';
 const overpassCache = new Map<string, { expiresAt: number; data: PlaceItem[] }>();
+const nominatimPoiCache = new Map<string, { expiresAt: number; data: PlaceItem[] }>();
 const OVERPASS_CACHE_TTL_MS = 15 * 60 * 1000;
+const NOMINATIM_CACHE_TTL_MS = 15 * 60 * 1000;
+const NOMINATIM_MIN_GAP_MS = 350;
+let nominatimQueue: Promise<unknown> = Promise.resolve();
+let lastNominatimCallAt = 0;
+const QUOTA_COOLDOWN_MS = 5 * 60 * 1000;
+const OSM_COOLDOWN_MS = 2 * 60 * 1000;
+let placesQuotaCooldownUntil = 0;
+let nominatimCooldownUntil = 0;
+let overpassCooldownUntil = 0;
+
+function runNominatimQueued<T>(fn: () => Promise<T>): Promise<T> {
+  const run = async () => {
+    const waitMs = Math.max(0, NOMINATIM_MIN_GAP_MS - (Date.now() - lastNominatimCallAt));
+    if (waitMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, waitMs));
+    }
+    lastNominatimCallAt = Date.now();
+    return fn();
+  };
+  const next = nominatimQueue.then(run, run);
+  nominatimQueue = next.catch(() => {});
+  return next;
+}
 
 export class MapsApiError extends Error {
   status: number;
@@ -64,7 +98,7 @@ interface GeocodeResult {
   name?: string;
 }
 
-const geocodeCache = new Map<string, { expiresAt: number; data: PlaceItem }>();
+const geocodeCache = new Map<string, { expiresAt: number; data: PlaceItem; suggestedRadiusMeters?: number }>();
 const GEOCODE_CACHE_TTL_MS = 30 * 60 * 1000;
 
 function parseLatLngLiteral(query: string): LatLng | null {
@@ -77,10 +111,118 @@ function parseLatLngLiteral(query: string): LatLng | null {
   return { lat, lng };
 }
 
+async function geocodeWithWikipedia(
+  query: string
+): Promise<{ place: PlaceItem; suggestedRadiusMeters: number } | null> {
+  const url = new URL('https://en.wikipedia.org/w/api.php');
+  url.searchParams.set('action', 'query');
+  url.searchParams.set('prop', 'coordinates|description');
+  url.searchParams.set('titles', query);
+  url.searchParams.set('redirects', '1');
+  url.searchParams.set('format', 'json');
+
+  const res = await fetch(url.toString(), {
+    headers: { 'User-Agent': OVERPASS_USER_AGENT },
+    signal: AbortSignal.timeout(8000),
+  });
+  if (!res.ok) return null;
+  const data = (await res.json()) as {
+    query?: {
+      pages?: Record<
+        string,
+        {
+          pageid?: number;
+          title?: string;
+          description?: string;
+          coordinates?: Array<{ lat?: number; lon?: number }>;
+        }
+      >;
+    };
+  };
+  const pages = Object.values(data.query?.pages ?? {});
+  const page = pages.find(
+    (p) => typeof p.coordinates?.[0]?.lat === 'number' && typeof p.coordinates?.[0]?.lon === 'number'
+  );
+  if (!page) return null;
+  const lat = page.coordinates![0].lat!;
+  const lng = page.coordinates![0].lon!;
+  const desc = (page.description || '').trim();
+  const isState = /\bstate\b/i.test(desc);
+  const label = desc ? `${page.title || query} — ${desc}` : page.title || query;
+
+  // Reject clearly non-Indian matches when the user didn't specify a foreign country
+  if (!hasForeignCountryHint(query) && desc && !/\bindia\b|\bindian\b|\b(?:andhra|telangana|karnataka|kerala|tamil|goa|maharashtra|delhi|rajasthan|gujarat|bengal|uttar|madhya|punjab|haryana|bihar|odisha|assam|sikkim|himachal|uttarakhand|ladakh|jammu|kashmir|puducherry|pondicherry|chandigarh|meghalaya|tripura|manipur|nagaland|mizoram|arunachal|jharkhand|chhattisgarh)\b/i.test(desc)) {
+    return null;
+  }
+
+  return {
+    suggestedRadiusMeters: isState ? 30_000 : 15_000,
+    place: {
+      id: `wiki-geo-${page.pageid ?? `${lat},${lng}`}`,
+      name: query,
+      address: label,
+      location: { lat, lng },
+      category: 'destination',
+      googleMapsUri: `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(
+        `${page.title || query}${!hasForeignCountryHint(query) ? ', India' : ''}`
+      )}`,
+    },
+  };
+}
+
+async function geocodeWithNominatim(query: string): Promise<{ place: PlaceItem; suggestedRadiusMeters: number }> {
+  if (Date.now() < nominatimCooldownUntil) {
+    throw new MapsApiError('Nominatim temporarily rate-limited.', 429, 'NOMINATIM_COOLDOWN');
+  }
+  const url = new URL(NOMINATIM_ENDPOINT);
+  url.searchParams.set('format', 'json');
+  url.searchParams.set('q', query);
+  url.searchParams.set('limit', '5');
+  url.searchParams.set('addressdetails', '1');
+  url.searchParams.set('accept-language', 'en');
+  if (!hasForeignCountryHint(query)) {
+    url.searchParams.set('countrycodes', 'in');
+  }
+
+  const res = await runNominatimQueued(() =>
+    fetch(url.toString(), {
+      headers: { 'User-Agent': OVERPASS_USER_AGENT },
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    })
+  );
+  if (!res.ok) {
+    if (res.status === 429 || res.status === 629 || res.status === 503 || res.status === 403) {
+      nominatimCooldownUntil = Date.now() + OSM_COOLDOWN_MS;
+    }
+    throw new MapsApiError(`Nominatim geocoding failed (${res.status}).`, res.status, 'GEOCODE_FAILED');
+  }
+  const rows = (await res.json()) as NominatimGeoResult[];
+  const best = pickBestNominatimResult(Array.isArray(rows) ? rows : [], query);
+  if (!best) {
+    throw new MapsApiError(`Could not find location "${query}".`, 404, 'ZERO_RESULTS');
+  }
+  const lat = Number(best.lat);
+  const lng = Number(best.lon);
+  const label = best.display_name || query;
+  const addrType = (best.addresstype || best.type || '').toLowerCase();
+  const suggestedRadiusMeters = addrType === 'state' || addrType === 'province' ? 35_000 : 15_000;
+  return {
+    suggestedRadiusMeters,
+    place: {
+      id: `nom-${best.place_id ?? best.osm_id ?? `${lat},${lng}`}`,
+      name: query,
+      address: label,
+      location: { lat, lng },
+      category: 'destination',
+      googleMapsUri: `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(label)}`,
+    },
+  };
+}
+
 async function geocodeWithOpenMeteo(query: string): Promise<PlaceItem> {
   const url = new URL('https://geocoding-api.open-meteo.com/v1/search');
   url.searchParams.set('name', query);
-  url.searchParams.set('count', '1');
+  url.searchParams.set('count', '10');
   url.searchParams.set('language', 'en');
   url.searchParams.set('format', 'json');
 
@@ -88,32 +230,23 @@ async function geocodeWithOpenMeteo(query: string): Promise<PlaceItem> {
   if (!res.ok) {
     throw new MapsApiError(`Fallback geocoding failed (${res.status}).`, res.status, 'GEOCODE_FAILED');
   }
-  const data = (await res.json()) as {
-    results?: Array<{
-      id?: number;
-      name?: string;
-      latitude?: number;
-      longitude?: number;
-      admin1?: string;
-      country?: string;
-    }>;
-  };
-  const first = data.results?.[0];
-  if (!first || typeof first.latitude !== 'number' || typeof first.longitude !== 'number') {
+  const data = (await res.json()) as { results?: OpenMeteoGeoResult[] };
+  const best = pickBestOpenMeteoResult(Array.isArray(data.results) ? data.results : [], query);
+  if (!best || typeof best.latitude !== 'number' || typeof best.longitude !== 'number') {
     throw new MapsApiError(`Could not find location "${query}".`, 404, 'ZERO_RESULTS');
   }
-  const label = [first.name, first.admin1, first.country].filter(Boolean).join(', ') || query;
+  const label = [best.name, best.admin1, best.country].filter(Boolean).join(', ') || query;
   return {
-    id: `om-${first.id ?? `${first.latitude},${first.longitude}`}`,
+    id: `om-${best.id ?? `${best.latitude},${best.longitude}`}`,
     name: query,
     address: label,
-    location: { lat: first.latitude, lng: first.longitude },
+    location: { lat: best.latitude, lng: best.longitude },
     category: 'destination',
     googleMapsUri: `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(label)}`,
   };
 }
 
-export async function geocodeLocation(query: string): Promise<PlaceItem> {
+async function geocodeLocationWithMeta(query: string): Promise<{ place: PlaceItem; suggestedRadiusMeters: number }> {
   const clean = query.trim();
   if (!clean) {
     throw new MapsApiError('Location query cannot be empty.', 400, 'INVALID_INPUT');
@@ -122,29 +255,38 @@ export async function geocodeLocation(query: string): Promise<PlaceItem> {
   const literal = parseLatLngLiteral(clean);
   if (literal) {
     return {
-      id: `${literal.lat},${literal.lng}`,
-      name: clean,
-      address: `${literal.lat.toFixed(4)}, ${literal.lng.toFixed(4)}`,
-      location: literal,
-      category: 'destination',
-      googleMapsUri: `https://www.google.com/maps/search/?api=1&query=${literal.lat},${literal.lng}`,
+      suggestedRadiusMeters: 15_000,
+      place: {
+        id: `${literal.lat},${literal.lng}`,
+        name: clean,
+        address: `${literal.lat.toFixed(4)}, ${literal.lng.toFixed(4)}`,
+        location: literal,
+        category: 'destination',
+        googleMapsUri: `https://www.google.com/maps/search/?api=1&query=${literal.lat},${literal.lng}`,
+      },
     };
   }
 
   const cacheKey = clean.toLowerCase();
   const hit = geocodeCache.get(cacheKey);
   if (hit && hit.expiresAt > Date.now()) {
-    return { ...hit.data };
+    return { place: { ...hit.data }, suggestedRadiusMeters: hit.suggestedRadiusMeters ?? 15_000 };
   }
 
-  const storeCache = (item: PlaceItem): PlaceItem => {
-    geocodeCache.set(cacheKey, { expiresAt: Date.now() + GEOCODE_CACHE_TTL_MS, data: item });
+  const storeCache = (item: PlaceItem, suggestedRadiusMeters = 15_000) => {
+    geocodeCache.set(cacheKey, {
+      expiresAt: Date.now() + GEOCODE_CACHE_TTL_MS,
+      data: item,
+      suggestedRadiusMeters,
+    });
     if (geocodeCache.size > 100) {
       const oldest = geocodeCache.keys().next().value;
       if (oldest) geocodeCache.delete(oldest);
     }
-    return item;
+    return { place: item, suggestedRadiusMeters };
   };
+
+  const preferIndia = !hasForeignCountryHint(clean);
 
   // 1) Primary: Google Geocoding API (if configured)
   const key = getMapsApiKey();
@@ -152,6 +294,7 @@ export async function geocodeLocation(query: string): Promise<PlaceItem> {
     try {
       const url = new URL('https://maps.googleapis.com/maps/api/geocode/json');
       url.searchParams.set('address', clean);
+      if (preferIndia) url.searchParams.set('region', 'in');
       url.searchParams.set('key', key);
 
       const res = await fetch(url.toString(), { signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
@@ -160,46 +303,74 @@ export async function geocodeLocation(query: string): Promise<PlaceItem> {
         const data = JSON.parse(text) as {
           status: string;
           error_message?: string;
-          results?: GeocodeResult[];
+          results?: Array<GeocodeResult & { types?: string[] }>;
         };
         if (data.status === 'OK' && data.results && data.results.length > 0) {
           const first = data.results[0];
           const loc = first.geometry?.location;
           if (loc && typeof loc.lat === 'number' && typeof loc.lng === 'number') {
-            return storeCache({
-              id: first.place_id || `${loc.lat},${loc.lng}`,
-              name: clean,
-              address: first.formatted_address || clean,
-              location: { lat: loc.lat, lng: loc.lng },
-              category: 'destination',
-              googleMapsUri: `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(
-                first.formatted_address || clean
-              )}`,
-            });
+            const isState = Boolean(first.types?.includes('administrative_area_level_1'));
+            return storeCache(
+              {
+                id: first.place_id || `${loc.lat},${loc.lng}`,
+                name: clean,
+                address: first.formatted_address || clean,
+                location: { lat: loc.lat, lng: loc.lng },
+                category: 'destination',
+                googleMapsUri: `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(
+                  first.formatted_address || clean
+                )}`,
+              },
+              isState ? 35_000 : 15_000
+            );
           }
         }
       }
     } catch {
-      // Fall through to Google Places Text Search / Open-Meteo Geocoding
+      // Fall through to Google Places Text Search / Nominatim / Open-Meteo
     }
 
     // 2) Secondary: Google Places API (New) Text Search (uses real Google Maps place_id & coordinates)
     try {
       const places = await searchPlacesText(clean, 'destination', { maxResultCount: 1 });
       if (places.length > 0) {
-        return storeCache({
-          ...places[0],
-          name: clean,
-          category: 'destination',
-        });
+        return storeCache(
+          {
+            ...places[0],
+            name: clean,
+            category: 'destination',
+          },
+          15_000
+        );
       }
     } catch {
-      // Fall through to Open-Meteo Geocoding
+      // Fall through to Nominatim / Open-Meteo Geocoding
     }
   }
 
-  // 3) Tertiary: Live keyless Open-Meteo Geocoding API (real geographic coordinates)
-  return storeCache(await geocodeWithOpenMeteo(clean));
+  // 3) Tertiary: Nominatim (India-aware) -> Wikipedia Coordinates (exact for Goa, Kochi, Pondicherry, etc.)
+  try {
+    const nom = await geocodeWithNominatim(clean);
+    return storeCache(nom.place, nom.suggestedRadiusMeters);
+  } catch {
+    // Fall through to Wikipedia Coordinates
+  }
+
+  try {
+    const wiki = await geocodeWithWikipedia(clean);
+    if (wiki) return storeCache(wiki.place, wiki.suggestedRadiusMeters);
+  } catch {
+    // Fall through to Open-Meteo Geocoding
+  }
+
+  // 4) Quaternary: Scored Open-Meteo Geocoding API (prefers India & population)
+  const om = await geocodeWithOpenMeteo(clean);
+  return storeCache(om, 15_000);
+}
+
+export async function geocodeLocation(query: string): Promise<PlaceItem> {
+  const { place } = await geocodeLocationWithMeta(query);
+  return place;
 }
 
 interface RawNewPlace {
@@ -360,6 +531,8 @@ export async function searchPlacesWithOverpass(
     return hit.data.slice(0, maxCount);
   }
 
+  if (Date.now() < overpassCooldownUntil) return [];
+
   const query = buildOverpassQuery(center, category, radius);
   let elements: OverpassElement[] = [];
 
@@ -373,16 +546,21 @@ export async function searchPlacesWithOverpass(
           'User-Agent': OVERPASS_USER_AGENT,
         },
         body,
-        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+        signal: AbortSignal.timeout(7000),
       });
-      if (!res.ok) continue;
+      if (!res.ok) {
+        if (res.status === 429 || res.status === 504 || res.status === 503) {
+          overpassCooldownUntil = Date.now() + OSM_COOLDOWN_MS;
+        }
+        continue;
+      }
       const json = (await res.json()) as { elements?: OverpassElement[] };
       if (Array.isArray(json.elements) && json.elements.length > 0) {
         elements = json.elements;
         break;
       }
     } catch {
-      // Try next Overpass endpoint
+      overpassCooldownUntil = Date.now() + OSM_COOLDOWN_MS;
     }
   }
 
@@ -470,6 +648,187 @@ export async function searchPlacesWithOverpass(
   return results.slice(0, maxCount);
 }
 
+async function fetchNominatimPoiQuery(q: string, viewbox: string, limit = 15): Promise<NominatimPoiResult[]> {
+  if (Date.now() < nominatimCooldownUntil) {
+    throw new MapsApiError('Nominatim temporarily rate-limited.', 429, 'NOMINATIM_COOLDOWN');
+  }
+  const params = new URLSearchParams({
+    format: 'jsonv2',
+    limit: String(limit),
+    bounded: '1',
+    'accept-language': 'en',
+    addressdetails: '1',
+    viewbox,
+    q,
+  });
+  const res = await runNominatimQueued(() =>
+    fetch(`${NOMINATIM_ENDPOINT}?${params.toString()}`, {
+      headers: { 'User-Agent': OVERPASS_USER_AGENT },
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    })
+  );
+  if (!res.ok) {
+    if (res.status === 429 || res.status === 629 || res.status === 503 || res.status === 403) {
+      nominatimCooldownUntil = Date.now() + OSM_COOLDOWN_MS;
+    }
+    throw new MapsApiError(`Nominatim place search failed (${res.status}).`, res.status, 'NOMINATIM_ERROR');
+  }
+  const rows = (await res.json()) as NominatimPoiResult[];
+  return Array.isArray(rows) ? rows : [];
+}
+
+const WIKI_NOISE_REGEX =
+  /\b(?:district|constituency|tehsil|mandal|taluk|airport|railway station|bus station|college|university|school|hospital|consulate|embassy|ward|block|division|subdivision|corporation|municipality|bank|post office|police|prison|jail|apartment|building|office|company|headquarters)\b/i;
+
+async function searchAttractionsWithWikipedia(
+  center: LatLng,
+  radiusMeters: number,
+  cityLabel: string,
+  maxCount: number
+): Promise<PlaceItem[]> {
+  const gsRadius = Math.min(10_000, Math.max(3000, Math.round(radiusMeters)));
+  const url = new URL('https://en.wikipedia.org/w/api.php');
+  url.searchParams.set('action', 'query');
+  url.searchParams.set('list', 'geosearch');
+  url.searchParams.set('gscoord', `${center.lat.toFixed(5)}|${center.lng.toFixed(5)}`);
+  url.searchParams.set('gsradius', String(gsRadius));
+  url.searchParams.set('gslimit', '25');
+  url.searchParams.set('format', 'json');
+
+  const res = await fetch(url.toString(), {
+    headers: { 'User-Agent': OVERPASS_USER_AGENT },
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+  });
+  if (!res.ok) return [];
+  const data = (await res.json()) as {
+    query?: {
+      geosearch?: Array<{ pageid: number; title: string; lat: number; lon: number; dist: number }>;
+    };
+  };
+  const items = data.query?.geosearch ?? [];
+  const cityShort = cityLabel.split(',')[0].trim();
+  const cityNorm = cityShort.toLowerCase();
+
+  return items
+    .filter((it) => {
+      const t = it.title.trim();
+      if (!t || t.toLowerCase() === cityNorm) return false;
+      if (WIKI_NOISE_REGEX.test(t)) return false;
+      return true;
+    })
+    .slice(0, maxCount)
+    .map((it) => ({
+      id: `wiki-${it.pageid}`,
+      name: it.title,
+      address: cityLabel || `${it.lat.toFixed(4)}, ${it.lon.toFixed(4)}`,
+      location: { lat: it.lat, lng: it.lon },
+      category: 'attraction' as const,
+      primaryType: 'Tourist Attraction',
+      googleMapsUri: `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(
+        cityShort ? `${it.title} ${cityShort}` : it.title
+      )}`,
+      directionsUri: `https://www.google.com/maps/dir/?api=1&destination=${it.lat},${it.lon}`,
+      websiteUri: `https://en.wikipedia.org/?curid=${it.pageid}`,
+    }));
+}
+
+export async function searchPlacesWithNominatim(
+  center: LatLng,
+  category: PlaceItem['category'],
+  options?: {
+    radiusMeters?: number;
+    maxResultCount?: number;
+    cityLabel?: string;
+    preferBudget?: boolean;
+  }
+): Promise<PlaceItem[]> {
+  if (category === 'origin' || category === 'destination') return [];
+  const radiusMeters = Math.min(45_000, Math.max(8000, options?.radiusMeters ?? 16_000));
+  const maxCount = Math.min(12, Math.max(1, options?.maxResultCount ?? 10));
+  // Share cache across explore & trip-generation calls for the same city regardless of radius
+  const cacheKey = `${category}:${center.lat.toFixed(2)},${center.lng.toFixed(2)}`;
+  const hit = nominatimPoiCache.get(cacheKey);
+  if (hit && hit.expiresAt > Date.now()) {
+    return hit.data.slice(0, maxCount);
+  }
+
+  const latDelta = Math.max(0.12, radiusMeters / 111_000);
+  const lngDelta = Math.max(
+    0.12,
+    radiusMeters / (111_000 * Math.max(0.2, Math.cos((center.lat * Math.PI) / 180)))
+  );
+  // Nominatim viewbox order: left(minLng), top(maxLat), right(maxLng), bottom(minLat)
+  const viewbox = [
+    (center.lng - lngDelta).toFixed(4),
+    (center.lat + latDelta).toFixed(4),
+    (center.lng + lngDelta).toFixed(4),
+    (center.lat - latDelta).toFixed(4),
+  ].join(',');
+
+  const queries =
+    category === 'hotel'
+      ? [options?.preferBudget ? 'hostel' : 'hotel']
+      : category === 'restaurant'
+        ? ['restaurant']
+        : ['[tourism=attraction]'];
+
+  const rows: NominatimPoiResult[] = [];
+  for (const q of queries) {
+    try {
+      const part = await fetchNominatimPoiQuery(q, viewbox, category === 'attraction' ? 15 : 18);
+      rows.push(...part);
+    } catch {
+      // Continue to secondary fallback
+    }
+  }
+
+  const maxRadiusKm = Math.max(16, Math.round(radiusMeters / 1000) + 6);
+  let results =
+    rows.length > 0
+      ? filterAndMapNominatimPlaces(
+          rows,
+          center,
+          category,
+          options?.cityLabel || '',
+          maxCount,
+          maxRadiusKm
+        )
+      : [];
+
+  // For attractions, top up with Wikipedia GeoSearch (separate host, real landmarks) when needed
+  if (
+    (category === 'attraction' || category === 'sightseeing') &&
+    results.length < Math.min(6, maxCount)
+  ) {
+    const wikiPlaces = await searchAttractionsWithWikipedia(
+      center,
+      radiusMeters,
+      options?.cityLabel || '',
+      maxCount
+    ).catch(() => [] as PlaceItem[]);
+    const seen = new Set(results.map((p) => p.name.toLowerCase()));
+    for (const p of wikiPlaces) {
+      if (!seen.has(p.name.toLowerCase())) {
+        seen.add(p.name.toLowerCase());
+        results.push(p);
+      }
+      if (results.length >= maxCount) break;
+    }
+  }
+
+  if (results.length > 0) {
+    nominatimPoiCache.set(cacheKey, {
+      expiresAt: Date.now() + NOMINATIM_CACHE_TTL_MS,
+      data: results,
+    });
+    if (nominatimPoiCache.size > 100) {
+      const oldest = nominatimPoiCache.keys().next().value;
+      if (oldest) nominatimPoiCache.delete(oldest);
+    }
+  }
+  return results;
+}
+
 export async function searchPlacesText(
   query: string,
   category: PlaceItem['category'],
@@ -483,13 +842,18 @@ export async function searchPlacesText(
   const key = getMapsApiKey();
   let lastError: MapsApiError | null = null;
 
-  if (key) {
+  const placesCooldownActive = Date.now() < placesQuotaCooldownUntil;
+
+  if (key && !placesCooldownActive) {
     try {
       const body: Record<string, unknown> = {
         textQuery: query.trim(),
         maxResultCount,
         languageCode: 'en',
       };
+      if (!hasForeignCountryHint(query)) {
+        body.regionCode = 'IN';
+      }
       if (options?.locationBias) {
         body.locationBias = {
           circle: {
@@ -527,6 +891,9 @@ export async function searchPlacesText(
         }
       } else {
         const quota = checkQuotaResponse(res.status, text);
+        if (quota) {
+          placesQuotaCooldownUntil = Date.now() + QUOTA_COOLDOWN_MS;
+        }
         let message = `Places search failed (${res.status}).`;
         try {
           const parsed = JSON.parse(text) as { error?: { message?: string } };
@@ -547,6 +914,13 @@ export async function searchPlacesText(
           ? err
           : new MapsApiError(err instanceof Error ? err.message : 'Places search failed.');
     }
+  } else if (placesCooldownActive) {
+    lastError = new MapsApiError(
+      'Google Places API daily quota exceeded; using live OpenStreetMap data.',
+      429,
+      'RESOURCE_EXHAUSTED',
+      true
+    );
   } else {
     lastError = new MapsApiError(
       'Google Maps API key is not configured on the server.',
@@ -555,7 +929,7 @@ export async function searchPlacesText(
     );
   }
 
-  // Live keyless fallback via OpenStreetMap Overpass for real hotels, restaurants, and attractions
+  // Live keyless fallback for real hotels, restaurants, and attractions across all cities
   if (category !== 'destination' && category !== 'origin') {
     const cityGuess = extractCityFromSearchQuery(query);
     let center = options?.locationBias?.center ?? null;
@@ -563,9 +937,9 @@ export async function searchPlacesText(
 
     if (!center && cityGuess.length >= 2) {
       try {
-        const geo = await geocodeWithOpenMeteo(cityGuess);
-        center = geo.location;
-        cityLabel = geo.address || cityGuess;
+        const geo = await geocodeLocationWithMeta(cityGuess);
+        center = geo.place.location;
+        cityLabel = geo.place.address || cityGuess;
       } catch {
         center = null;
       }
@@ -573,14 +947,39 @@ export async function searchPlacesText(
 
     if (center) {
       const preferBudget = /\b(?:low|budget|cheap|affordable|hostel|guesthouse|lodge)\b/i.test(query);
-      const osmPlaces = await searchPlacesWithOverpass(center, category, {
-        radiusMeters: options?.locationBias?.radiusMeters ?? (category === 'restaurant' ? 5000 : 8000),
+      const radiusMeters = options?.locationBias?.radiusMeters ?? (category === 'restaurant' ? 12_000 : 16_000);
+
+      // 1) Reliable bounded Nominatim OSM search (accurate for every Indian city)
+      const nomPlaces = await searchPlacesWithNominatim(center, category, {
+        radiusMeters,
         maxResultCount,
         cityLabel,
         preferBudget,
-      });
-      if (osmPlaces.length > 0) {
-        return osmPlaces;
+      }).catch(() => [] as PlaceItem[]);
+      if (nomPlaces.length >= Math.min(4, maxResultCount)) {
+        return nomPlaces;
+      }
+
+      // 2) Secondary: Overpass API only when Nominatim returned fewer than 4 real places
+      const osmPlaces = await searchPlacesWithOverpass(center, category, {
+        radiusMeters: Math.min(20_000, radiusMeters),
+        maxResultCount,
+        cityLabel,
+        preferBudget,
+      }).catch(() => [] as PlaceItem[]);
+
+      const merged = [...nomPlaces];
+      const seen = new Set(merged.map((p) => p.name.toLowerCase()));
+      for (const p of osmPlaces) {
+        const norm = p.name.toLowerCase();
+        if (!seen.has(norm)) {
+          seen.add(norm);
+          merged.push(p);
+        }
+        if (merged.length >= maxResultCount) break;
+      }
+      if (merged.length > 0) {
+        return merged;
       }
     }
   }
@@ -659,11 +1058,18 @@ export async function searchNearbyPlaces(
   }
 
   if (category !== 'destination' && category !== 'origin') {
+    const nomPlaces = await searchPlacesWithNominatim(center, category, {
+      radiusMeters,
+      maxResultCount,
+    }).catch(() => [] as PlaceItem[]);
+    if (nomPlaces.length >= Math.min(4, maxResultCount)) return nomPlaces;
+
     const osmPlaces = await searchPlacesWithOverpass(center, category, {
       radiusMeters,
       maxResultCount,
-    });
-    if (osmPlaces.length > 0) return osmPlaces;
+    }).catch(() => [] as PlaceItem[]);
+    if (osmPlaces.length > 0) return [...nomPlaces, ...osmPlaces].slice(0, maxResultCount);
+    if (nomPlaces.length > 0) return nomPlaces;
   }
 
   if (lastError) throw lastError;
@@ -870,6 +1276,8 @@ export interface DestinationExploreResult {
   hotels: PlaceItem[];
   restaurants: PlaceItem[];
   attractions: PlaceItem[];
+  errors?: Partial<Record<'hotels' | 'restaurants' | 'attractions', string>>;
+  partial?: boolean;
   cached: boolean;
 }
 
@@ -890,25 +1298,64 @@ export async function exploreDestination(query: string): Promise<DestinationExpl
     return { ...hit.data, cached: true };
   }
 
-  const destination = await geocodeLocation(clean);
-  const locationBias = { center: destination.location, radiusMeters: 15_000 };
+  const { place: destination, suggestedRadiusMeters } = await geocodeLocationWithMeta(clean);
+  const locationBias = { center: destination.location, radiusMeters: suggestedRadiusMeters };
 
-  const [hotels, restaurants, attractions] = await Promise.all([
-    searchPlacesText(`hotels in ${clean}`, 'hotel', { locationBias, maxResultCount: 10 }).catch(
-      () => [] as PlaceItem[]
-    ),
+  const [hotelsSettled, restaurantsSettled, attractionsSettled] = await Promise.allSettled([
+    searchPlacesText(`hotels in ${clean}`, 'hotel', { locationBias, maxResultCount: 10 }),
     searchPlacesText(`best restaurants in ${clean}`, 'restaurant', {
       locationBias,
       maxResultCount: 10,
-    }).catch(() => [] as PlaceItem[]),
+    }),
     searchPlacesText(`top tourist attractions in ${clean}`, 'attraction', {
       locationBias,
       maxResultCount: 10,
-    }).catch(() => [] as PlaceItem[]),
+    }),
   ]);
 
-  const data = { destination, hotels, restaurants, attractions };
-  if (hotels.length > 0 || restaurants.length > 0 || attractions.length > 0) {
+  const errors: Partial<Record<'hotels' | 'restaurants' | 'attractions', string>> = {};
+  let sawQuota = false;
+
+  const extractSettled = (
+    settled: PromiseSettledResult<PlaceItem[]>,
+    key: 'hotels' | 'restaurants' | 'attractions'
+  ): PlaceItem[] => {
+    if (settled.status === 'fulfilled') return settled.value;
+    const err = settled.reason;
+    if (err instanceof MapsApiError) {
+      if (err.quotaExceeded) sawQuota = true;
+      errors[key] = err.message;
+    } else {
+      errors[key] = err instanceof Error ? err.message : `Failed to load ${key}.`;
+    }
+    return [];
+  };
+
+  const hotels = extractSettled(hotelsSettled, 'hotels');
+  const restaurants = extractSettled(restaurantsSettled, 'restaurants');
+  const attractions = extractSettled(attractionsSettled, 'attractions');
+
+  const errorKeys = Object.keys(errors);
+  if (hotels.length === 0 && restaurants.length === 0 && attractions.length === 0 && errorKeys.length === 3) {
+    throw new MapsApiError(
+      `Unable to load places for "${clean}". ${errors.hotels || errors.restaurants || errors.attractions || ''}`.trim(),
+      sawQuota ? 429 : 502,
+      sawQuota ? 'RESOURCE_EXHAUSTED' : 'EXPLORE_FAILED',
+      sawQuota
+    );
+  }
+
+  const partial = errorKeys.length > 0;
+  const data: Omit<DestinationExploreResult, 'cached'> = {
+    destination,
+    hotels,
+    restaurants,
+    attractions,
+    ...(partial ? { errors, partial: true } : {}),
+  };
+
+  // Only cache complete responses where all 3 categories returned real places
+  if (hotels.length > 0 && restaurants.length > 0 && attractions.length > 0) {
     exploreCache.set(cacheKey, { expiresAt: Date.now() + EXPLORE_CACHE_TTL_MS, data });
     if (exploreCache.size > 40) {
       const oldestKey = exploreCache.keys().next().value;
