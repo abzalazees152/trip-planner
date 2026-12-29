@@ -1,13 +1,32 @@
 import { ArrowRight, Compass, MapPin, Mic, Moon, Route, Sun, Utensils } from 'lucide-react';
+import { HomeChatAssistant } from './HomeChatAssistant';
+import type { GeneratedTrip, PlaceItem } from '../types/trip';
+import type { VoiceState } from '../hooks/useVoiceAssistant';
 
 interface WelcomePageProps {
   onGetStarted: () => void;
   onPlanTrip: (preset?: { origin: string; destination: string }) => void;
   onOpenVoice: () => void;
   onExploreMap: () => void;
+  onOpenMst?: () => void;
+  onOpenProfile?: () => void;
   theme: 'dark' | 'light';
   onToggleTheme: () => void;
   mapsAvailable: boolean;
+  userName?: string;
+  plansCount?: number;
+  activeTrip?: GeneratedTrip | null;
+  userLocation?: { lat: number; lng: number } | null;
+  voiceState?: VoiceState;
+  onSpeakText?: (text: string) => void;
+  onStopSpeaking?: () => void;
+  onMoveToFullPlanner?: (payload: {
+    userMessage?: string;
+    assistantMessage: string;
+    earlierMessages?: Array<{ role: 'user' | 'assistant'; content: string }>;
+    places?: PlaceItem[];
+  }) => void;
+  onPlacesDiscovered?: (places: PlaceItem[]) => void;
 }
 
 const HERO_IMG = '/src/assets/images/hero_trip_planner_1798436523615.jpg';
@@ -20,16 +39,40 @@ export function WelcomePage({
   onPlanTrip,
   onOpenVoice,
   onExploreMap,
+  onOpenMst,
+  onOpenProfile,
   theme,
   onToggleTheme,
+  userName,
+  plansCount = 0,
+  activeTrip = null,
+  userLocation = null,
+  voiceState = 'idle',
+  onSpeakText,
+  onStopSpeaking,
+  onMoveToFullPlanner,
+  onPlacesDiscovered,
 }: WelcomePageProps) {
   return (
     <main className="bg-[#F7F7F7] dark:bg-[#101010] text-[#0A0A0A] dark:text-white transition-colors duration-200">
       {/* Utility Theme Row */}
-      <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pt-6 flex items-center justify-between gap-4">
-        <p className="text-xs sm:text-sm text-neutral-600 dark:text-neutral-400">
-          Your Journey, Your Plan, Your AI Travel Assistant.
-        </p>
+      <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pt-6 flex flex-wrap items-center justify-between gap-4">
+        <div className="flex flex-wrap items-center gap-3">
+          <p className="text-xs sm:text-sm text-neutral-600 dark:text-neutral-400">
+            {userName
+              ? `Welcome back, ${userName} · Your AI Travel Assistant is ready.`
+              : 'Your Journey, Your Plan, Your AI Travel Assistant.'}
+          </p>
+          {onOpenProfile && (
+            <button
+              type="button"
+              onClick={onOpenProfile}
+              className="text-xs font-semibold text-[#DC0000] dark:text-[#FF4A4A] hover:underline cursor-pointer"
+            >
+              {plansCount} {plansCount === 1 ? 'Plan' : 'Plans'} Made · View Profile
+            </button>
+          )}
+        </div>
         <button
           type="button"
           onClick={onToggleTheme}
@@ -59,7 +102,7 @@ export function WelcomePage({
               <button
                 type="button"
                 onClick={onGetStarted}
-                className="inline-flex items-center gap-2 px-6 py-3 rounded-md bg-[#FF0000] hover:bg-[#D90000] text-white text-sm font-semibold whitespace-nowrap shrink-0 transition-colors cursor-pointer"
+                className="inline-flex items-center gap-2 px-6 py-3 rounded-xl bg-gradient-to-br from-[#FF2A2A] via-[#E60000] to-[#8F0000] text-white text-sm font-semibold whitespace-nowrap shrink-0 ring-1 ring-white/25 shadow-[0_6px_18px_-4px_rgba(255,0,0,0.6)] transition-all duration-200 hover:scale-105 hover:shadow-[0_8px_22px_-3px_rgba(255,0,0,0.75)] cursor-pointer"
               >
                 Get Started
                 <ArrowRight className="w-4 h-4" />
@@ -67,17 +110,17 @@ export function WelcomePage({
               <button
                 type="button"
                 onClick={() => onPlanTrip()}
-                className="inline-flex items-center gap-2 px-5 py-3 rounded-md border border-neutral-300 dark:border-[#2E2E2E] bg-white dark:bg-[#1C1C1C] hover:border-[#FF0000] text-neutral-950 dark:text-white text-sm font-semibold whitespace-nowrap shrink-0 transition-colors cursor-pointer"
+                className="inline-flex items-center gap-2 px-5 py-3 rounded-xl bg-gradient-to-br from-[#FF2A2A] via-[#E60000] to-[#8F0000] text-white text-sm font-semibold whitespace-nowrap shrink-0 ring-1 ring-white/25 shadow-[0_6px_18px_-4px_rgba(255,0,0,0.6)] transition-all duration-200 hover:scale-105 hover:shadow-[0_8px_22px_-3px_rgba(255,0,0,0.75)] cursor-pointer"
               >
-                <Compass className="w-4 h-4 text-[#DC0000] dark:text-[#FF3B3B]" />
+                <Compass className="w-4 h-4 text-white" />
                 Plan My Trip
               </button>
               <button
                 type="button"
                 onClick={onOpenVoice}
-                className="inline-flex items-center gap-2 px-5 py-3 rounded-md border border-neutral-300 dark:border-[#2E2E2E] bg-transparent hover:bg-neutral-100 dark:hover:bg-[#1C1C1C] text-neutral-900 dark:text-white text-sm font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer"
+                className="inline-flex items-center gap-2 px-5 py-3 rounded-xl bg-gradient-to-br from-[#FF2A2A] via-[#E60000] to-[#8F0000] text-white text-sm font-semibold whitespace-nowrap shrink-0 ring-1 ring-white/25 shadow-[0_6px_18px_-4px_rgba(255,0,0,0.6)] transition-all duration-200 hover:scale-105 hover:shadow-[0_8px_22px_-3px_rgba(255,0,0,0.75)] cursor-pointer"
               >
-                <Mic className="w-4 h-4 text-[#DC0000] dark:text-[#FF3B3B]" />
+                <Mic className="w-4 h-4 text-white" />
                 Voice Assistant
               </button>
             </div>
@@ -87,7 +130,7 @@ export function WelcomePage({
               <span aria-hidden="true">·</span>
               <span>MCP Tools</span>
               <span aria-hidden="true">·</span>
-              <span>ElevenLabs Voice</span>
+              <span>Gemini Voice</span>
             </div>
           </div>
 
@@ -120,6 +163,20 @@ export function WelcomePage({
         </div>
       </section>
 
+      {/* Inline AI Chat Assistant */}
+      {onSpeakText && onStopSpeaking && (
+        <HomeChatAssistant
+          activeTrip={activeTrip}
+          userLocation={userLocation}
+          voiceState={voiceState}
+          onSpeakText={onSpeakText}
+          onStopSpeaking={onStopSpeaking}
+          onOpenVoiceDrawer={onOpenVoice}
+          onMoveToFullPlanner={onMoveToFullPlanner}
+          onPlacesDiscovered={onPlacesDiscovered}
+        />
+      )}
+
       {/* Capabilities Band */}
       <section className="border-y border-neutral-200 dark:border-[#222222] bg-white dark:bg-[#141414]">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-14">
@@ -133,14 +190,26 @@ export function WelcomePage({
           </div>
 
           <div className="mt-10 grid grid-cols-1 md:grid-cols-3 gap-6">
-            <div className="p-6 rounded-xl border border-neutral-200 dark:border-[#262626] bg-[#FAFAFA] dark:bg-[#1C1C1C]">
-              <Route className="w-5 h-5 text-[#DC0000] dark:text-[#FF3B3B]" />
-              <h3 className="mt-4 font-display text-lg font-semibold text-neutral-950 dark:text-white">
-                01. Live Route &amp; Distance
-              </h3>
-              <p className="mt-2 text-sm text-neutral-600 dark:text-neutral-400 leading-relaxed">
-                Computes real travel distances, driving durations, polylines, and turn-by-turn directions directly on the interactive Google Map.
-              </p>
+            <div className="p-6 rounded-xl border border-neutral-200 dark:border-[#262626] bg-[#FAFAFA] dark:bg-[#1C1C1C] flex flex-col justify-between gap-4">
+              <div>
+                <Route className="w-5 h-5 text-[#DC0000] dark:text-[#FF3B3B]" />
+                <h3 className="mt-4 font-display text-lg font-semibold text-neutral-950 dark:text-white">
+                  01. Minimum Spanning Tree Route
+                </h3>
+                <p className="mt-2 text-sm text-neutral-600 dark:text-neutral-400 leading-relaxed">
+                  Computes real travel distances and applies Kruskal&apos;s and Prim&apos;s Minimum Spanning Tree algorithms to connect every stop with minimal total travel distance.
+                </p>
+              </div>
+              {onOpenMst && (
+                <button
+                  type="button"
+                  onClick={onOpenMst}
+                  className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#DC0000] dark:text-[#FF4A4A] hover:underline self-start cursor-pointer"
+                >
+                  Open Min Route (MST)
+                  <ArrowRight className="w-3.5 h-3.5" />
+                </button>
+              )}
             </div>
 
             <div className="p-6 rounded-xl border border-neutral-200 dark:border-[#262626] bg-[#FAFAFA] dark:bg-[#1C1C1C]">
@@ -159,7 +228,7 @@ export function WelcomePage({
                 03. Voice-Driven Agent
               </h3>
               <p className="mt-2 text-sm text-neutral-600 dark:text-neutral-400 leading-relaxed">
-                Speak commands like &ldquo;Plan a three-day trip from Guntur to Hyderabad&rdquo; and hear natural spoken answers via ElevenLabs.
+                Speak commands like &ldquo;Plan a three-day trip from Guntur to Hyderabad&rdquo; and hear natural spoken answers via Gemini Voice.
               </p>
             </div>
           </div>

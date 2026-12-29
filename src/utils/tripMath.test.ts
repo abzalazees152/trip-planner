@@ -6,6 +6,8 @@ import {
   formatDistanceKm,
   formatDuration,
   formatINR,
+  getBudgetTier,
+  isLowBudgetTrip,
   parseDurationStringSeconds,
   sanitizeExternalUrl,
   validateTripForm,
@@ -91,4 +93,39 @@ test('sanitizeExternalUrl blocks javascript and data URIs', () => {
   assert.equal(sanitizeExternalUrl('https://maps.google.com/?q=test'), 'https://maps.google.com/?q=test');
   assert.equal(sanitizeExternalUrl('javascript:alert(1)'), undefined);
   assert.equal(sanitizeExternalUrl('data:text/html,<script>alert(1)</script>'), undefined);
+});
+
+test('getBudgetTier, isLowBudgetTrip, and low-budget estimateTripCost keep totals affordable', () => {
+  assert.equal(getBudgetTier(5000, 2, 3), 'ultra_budget');
+  assert.equal(getBudgetTier(18000, 2, 3), 'budget');
+  assert.equal(getBudgetTier(36000, 2, 3), 'moderate');
+  assert.equal(getBudgetTier(80000, 2, 3), 'luxury');
+  assert.equal(isLowBudgetTrip(8000, 2, 3), true);
+  assert.equal(isLowBudgetTrip(60000, 2, 3), false);
+
+  const lowBudget = estimateTripCost({
+    distanceKm: 270,
+    days: 3,
+    travellers: 2,
+    mode: 'Train',
+    budgetINR: 8000,
+  });
+  const moderate = estimateTripCost({
+    distanceKm: 270,
+    days: 3,
+    travellers: 2,
+    mode: 'Car',
+    budgetINR: 40000,
+  });
+  assert.ok(lowBudget.total < moderate.total * 0.5);
+  assert.equal(lowBudget.withinBudget, true);
+  assert.equal(
+    lowBudget.total,
+    lowBudget.transport +
+      lowBudget.accommodation +
+      lowBudget.food +
+      lowBudget.activities +
+      lowBudget.localTransit +
+      lowBudget.contingency
+  );
 });

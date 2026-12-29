@@ -1,8 +1,7 @@
-import { audioAi, isGeminiConfigured } from './geminiClient';
+import { audioAi, isGeminiConfigured, isRateLimitError } from './geminiClient';
 import type { VoiceStatus } from '../src/types/trip';
 
-const DEFAULT_ELEVENLABS_VOICE_ID = '21m00Tcm4TlvDq8ikWAM';
-const REQUEST_TIMEOUT_MS = 20_000;
+let geminiTtsRateLimitedUntil = 0;
 
 export class VoiceServiceError extends Error {
   status: number;
@@ -17,86 +16,44 @@ export class VoiceServiceError extends Error {
 }
 
 export function getVoiceStatus(): VoiceStatus {
-  const elevenLabsConfigured = Boolean(process.env.ELEVENLABS_API_KEY?.trim());
-  const geminiSpeechConfigured = isGeminiConfigured();
-  const preferredEngine: VoiceStatus['preferredEngine'] = elevenLabsConfigured
-    ? 'elevenlabs'
-    : geminiSpeechConfigured
-      ? 'gemini'
-      : 'browser';
+  const geminiSpeechConfigured =
+    isGeminiConfigured() && Date.now() >= geminiTtsRateLimitedUntil;
+  const preferredEngine: VoiceStatus['preferredEngine'] = geminiSpeechConfigured
+    ? 'gemini'
+    : 'browser';
 
   return {
-    elevenLabsConfigured,
     geminiSpeechConfigured,
     preferredEngine,
-    voiceId: process.env.ELEVENLABS_VOICE_ID?.trim() || undefined,
   };
 }
 
 export async function synthesizeSpeech(
   text: string,
-  options?: { engine?: 'elevenlabs' | 'gemini' | 'auto' }
-): Promise<{ audioBase64: string; mimeType: string; engine: 'elevenlabs' | 'gemini' }> {
+  _options?: { engine?: 'gemini' | 'auto' }
+): Promise<{ audioBase64: string; mimeType: string; engine: 'gemini' }> {
   const cleanText = text.trim().slice(0, 2500);
   if (!cleanText) {
     throw new VoiceServiceError('Text to synthesize cannot be empty.', 400, 'INVALID_INPUT');
   }
 
-  const requested = options?.engine ?? 'auto';
-  const elevenKey = process.env.ELEVENLABS_API_KEY?.trim();
-  const voiceId = (process.env.ELEVENLABS_VOICE_ID?.trim() || DEFAULT_ELEVENLABS_VOICE_ID).replace(
-    /[^a-zA-Z0-9_-]/g,
-    ''
-  );
-
-  if (requested === 'elevenlabs' && !elevenKey) {
+  if (!isGeminiConfigured()) {
     throw new VoiceServiceError(
-      'ElevenLabs API key is not configured. Add ELEVENLABS_API_KEY in Settings > Secrets.',
+      'GEMINI_API_KEY is not configured. Using browser voice playback.',
       503,
-      'ELEVENLABS_NOT_CONFIGURED'
+      'GEMINI_NOT_CONFIGURED'
     );
   }
 
-  if ((requested === 'elevenlabs' || requested === 'auto') && elevenKey) {
-    const res = await fetch(
-      `https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(voiceId)}`,
-      {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Accept: 'audio/mpeg',
-          'xi-api-key': elevenKey,
-        },
-        body: JSON.stringify({
-          text: cleanText,
-          model_id: 'eleven_multilingual_v2',
-          voice_settings: {
-            stability: 0.5,
-            similarity_boost: 0.75,
-          },
-        }),
-        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-      }
+  if (Date.now() < geminiTtsRateLimitedUntil) {
+    throw new VoiceServiceError(
+      'Gemini speech rate limit reached temporarily. Using browser voice playback.',
+      429,
+      'GEMINI_TTS_RATE_LIMITED'
     );
-
-    if (!res.ok) {
-      const errText = await res.text().catch(() => '');
-      throw new VoiceServiceError(
-        `ElevenLabs TTS failed (${res.status}): ${errText.slice(0, 200)}`,
-        res.status,
-        'ELEVENLABS_TTS_FAILED'
-      );
-    }
-
-    const buf = Buffer.from(await res.arrayBuffer());
-    return {
-      audioBase64: buf.toString('base64'),
-      mimeType: 'audio/mpeg',
-      engine: 'elevenlabs',
-    };
   }
 
-  if ((requested === 'gemini' || requested === 'auto') && isGeminiConfigured()) {
+  try {
     const interaction = await audioAi.interactions.create({
       model: 'gemini-3.8-flash-lite-tts',
       input: [
@@ -128,97 +85,98 @@ export async function synthesizeSpeech(
       throw new VoiceServiceError('Gemini TTS returned no audio data.', 502, 'GEMINI_TTS_EMPTY');
     }
 
+    const mimeRaw = audio.mime_type || 'audio/wav';
+    let finalBase64 = audio.data;
+    let finalMime = mimeRaw;
+
+    if (/pcm|l16/i.test(mimeRaw)) {
+      const pcmBuf = Buffer.from(audio.data, 'base64');
+      const isAlreadyWav =
+        pcmBuf.length >= 12 &&
+        pcmBuf.subarray(0, 4).toString('ascii') === 'RIFF' &&
+        pcmBuf.subarray(8, 12).toString('ascii') === 'WAVE';
+      if (!isAlreadyWav) {
+        const rateMatch = mimeRaw.match(/rate=(\d+)/i);
+        const sampleRate = rateMatch ? Number(rateMatch[1]) : 24000;
+        const header = Buffer.alloc(44);
+        header.write('RIFF', 0);
+        header.writeUInt32LE(36 + pcmBuf.length, 4);
+        header.write('WAVE', 8);
+        header.write('fmt ', 12);
+        header.writeUInt32LE(16, 16);
+        header.writeUInt16LE(1, 20);
+        header.writeUInt16LE(1, 22);
+        header.writeUInt32LE(sampleRate, 24);
+        header.writeUInt32LE(sampleRate * 2, 28);
+        header.writeUInt16LE(2, 32);
+        header.writeUInt16LE(16, 34);
+        header.write('data', 36);
+        header.writeUInt32LE(pcmBuf.length, 40);
+        finalBase64 = Buffer.concat([header, pcmBuf]).toString('base64');
+        finalMime = 'audio/wav';
+      }
+    }
+
     return {
-      audioBase64: audio.data,
-      mimeType: audio.mime_type || 'audio/wav',
+      audioBase64: finalBase64,
+      mimeType: finalMime,
       engine: 'gemini',
     };
+  } catch (err) {
+    if (err instanceof VoiceServiceError) throw err;
+    if (isRateLimitError(err)) {
+      geminiTtsRateLimitedUntil = Date.now() + 15 * 60 * 1000;
+      throw new VoiceServiceError(
+        'Gemini speech rate limit reached temporarily. Using browser voice playback.',
+        429,
+        'GEMINI_TTS_RATE_LIMITED'
+      );
+    }
+    throw new VoiceServiceError(
+      err instanceof Error ? err.message : 'Gemini speech synthesis failed.',
+      502,
+      'GEMINI_TTS_FAILED'
+    );
   }
-
-  throw new VoiceServiceError(
-    'No server TTS provider is configured. Set ELEVENLABS_API_KEY in Settings > Secrets.',
-    503,
-    'TTS_NOT_CONFIGURED'
-  );
 }
 
 export async function transcribeAudio(
   audioBase64: string,
   mimeType: string
-): Promise<{ text: string; engine: 'elevenlabs' | 'gemini' }> {
+): Promise<{ text: string; engine: 'gemini' }> {
   const cleanBase64 = audioBase64.replace(/^data:[^;]+;base64,/, '').trim();
   if (!cleanBase64) {
     throw new VoiceServiceError('Audio payload is empty.', 400, 'INVALID_INPUT');
   }
 
   const safeMime = (mimeType || 'audio/webm').split(';')[0].trim();
-  const elevenKey = process.env.ELEVENLABS_API_KEY?.trim();
 
-  if (elevenKey) {
-    const bytes = Buffer.from(cleanBase64, 'base64');
-    const ext = safeMime.includes('wav')
-      ? 'wav'
-      : safeMime.includes('mp4') || safeMime.includes('m4a')
-        ? 'm4a'
-        : safeMime.includes('mpeg') || safeMime.includes('mp3')
-          ? 'mp3'
-          : 'webm';
-    const form = new FormData();
-    form.append('model_id', 'scribe_v1');
-    form.append('file', new Blob([bytes], { type: safeMime }), `recording.${ext}`);
+  if (!isGeminiConfigured()) {
+    throw new VoiceServiceError(
+      'GEMINI_API_KEY is not configured for audio transcription.',
+      503,
+      'GEMINI_NOT_CONFIGURED'
+    );
+  }
 
-    const res = await fetch('https://api.elevenlabs.io/v1/speech-to-text', {
-      method: 'POST',
-      headers: {
-        'xi-api-key': elevenKey,
+  const interaction = await audioAi.interactions.create({
+    model: 'gemini-3.5-transcribe',
+    input: [
+      {
+        type: 'audio',
+        data: cleanBase64,
+        mime_type: safeMime,
       },
-      body: form,
-      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-    });
-
-    if (res.ok) {
-      const data = (await res.json()) as { text?: string };
-      if (data.text && data.text.trim().length > 0) {
-        return { text: data.text.trim(), engine: 'elevenlabs' };
-      }
-    }
-    // If ElevenLabs STT fails or is unsupported on key plan, continue to Gemini transcription if available
-    if (!isGeminiConfigured()) {
-      const errText = await res.text().catch(() => '');
-      throw new VoiceServiceError(
-        `ElevenLabs STT failed (${res.status}): ${errText.slice(0, 180)}`,
-        res.status,
-        'ELEVENLABS_STT_FAILED'
-      );
-    }
+      {
+        type: 'text',
+        text: 'Transcribe the spoken travel request verbatim. Return only the transcript text.',
+      },
+    ],
+    store: false,
+  });
+  const transcript = interaction.output_text?.trim() || '';
+  if (!transcript) {
+    throw new VoiceServiceError('No speech detected in the recording.', 422, 'EMPTY_TRANSCRIPT');
   }
-
-  if (isGeminiConfigured()) {
-    const interaction = await audioAi.interactions.create({
-      model: 'gemini-3.5-transcribe',
-      input: [
-        {
-          type: 'audio',
-          data: cleanBase64,
-          mime_type: safeMime,
-        },
-        {
-          type: 'text',
-          text: 'Transcribe the spoken travel request verbatim. Return only the transcript text.',
-        },
-      ],
-      store: false,
-    });
-    const transcript = interaction.output_text?.trim() || '';
-    if (!transcript) {
-      throw new VoiceServiceError('No speech detected in the recording.', 422, 'EMPTY_TRANSCRIPT');
-    }
-    return { text: transcript, engine: 'gemini' };
-  }
-
-  throw new VoiceServiceError(
-    'No server speech-to-text provider is configured.',
-    503,
-    'STT_NOT_CONFIGURED'
-  );
+  return { text: transcript, engine: 'gemini' };
 }

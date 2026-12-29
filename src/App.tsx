@@ -1,18 +1,55 @@
 import { useEffect, useState } from 'react';
 import { APIProvider } from '@vis.gl/react-google-maps';
-import { Moon, Sun } from 'lucide-react';
+import {
+  createUserWithEmailAndPassword,
+  onAuthStateChanged,
+  sendEmailVerification,
+  signInWithEmailAndPassword,
+  signInWithPopup,
+  signOut,
+  updateProfile,
+  type User,
+} from 'firebase/auth';
+import { Loader2, Moon, Sun } from 'lucide-react';
+import { auth, googleProvider } from './lib/firebase';
+import {
+  deleteTripFromFirestore,
+  ensureUserProfile,
+  incrementUserPlansCount,
+  loadUserSavedTrips,
+  saveTripToFirestore,
+  updateUserDisplayName,
+  type UserProfileRecord,
+} from './services/userDataService';
+import { ErrorBoundary } from './components/ErrorBoundary';
+import { AuthPage } from './components/AuthPage';
+import { ProfilePage } from './components/ProfilePage';
 import { Navbar, type AppView } from './components/Navbar';
 import { QuotaBanner } from './components/QuotaBanner';
 import { WelcomePage } from './components/WelcomePage';
 import { TripPlannerForm } from './components/TripPlannerForm';
 import { TripDashboard } from './components/TripDashboard';
+import { MstRoutePanel } from './components/MstRoutePanel';
 import { VoiceAssistantDrawer } from './components/VoiceAssistantDrawer';
 import { SavedTripsPanel } from './components/SavedTripsPanel';
 import { useVoiceAssistant } from './hooks/useVoiceAssistant';
 import { formatTripForDownload } from './utils/tripMath';
-import type { GeneratedTrip, PlaceItem, RouteInfo, TripFormData } from './types/trip';
+import {
+  canAutoGenerateTrip,
+  ensureOriginForAutoPlan,
+  extractTripPlanFromConversation,
+} from './utils/chatTripExtractor';
+import { replaceDayInItinerary } from './utils/dayPlanEditor';
+import type {
+  DayPlan,
+  GeneratedTrip,
+  PlaceItem,
+  RainImpactAnalysis,
+  RouteInfo,
+  TripFormData,
+  WeatherData,
+} from './types/trip';
 
-const SAVED_TRIPS_KEY = 'ai_smart_trip_planner_saved_v1';
 const THEME_KEY = 'ai_smart_trip_planner_theme';
 const MAPS_API_KEY = (import.meta.env.VITE_GOOGLE_MAPS_API_KEY || '').trim();
 
@@ -33,21 +70,10 @@ function createDefaultForm(): TripFormData {
     startDate,
     returnDate,
     travellers: 2,
-    budget: 20000,
+    budget: 8000,
     preferences: ['Historical Places', 'Food'],
-    transportation: 'Car',
+    transportation: 'Train',
   };
-}
-
-function loadSavedTrips(): GeneratedTrip[] {
-  try {
-    const raw = localStorage.getItem(SAVED_TRIPS_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
-  } catch {
-    return [];
-  }
 }
 
 export default function App() {
@@ -68,10 +94,13 @@ export default function App() {
     return 'welcome';
   });
 
+  const [authReady, setAuthReady] = useState(false);
+  const [user, setUser] = useState<User | null>(null);
+  const [userProfile, setUserProfile] = useState<UserProfileRecord | null>(null);
   const [formPreset, setFormPreset] = useState<TripFormData>(createDefaultForm);
   const [formKey, setFormKey] = useState(0);
   const [activeTrip, setActiveTrip] = useState<GeneratedTrip | null>(null);
-  const [savedTrips, setSavedTrips] = useState<GeneratedTrip[]>(loadSavedTrips);
+  const [savedTrips, setSavedTrips] = useState<GeneratedTrip[]>([]);
   const [isGenerating, setIsGenerating] = useState(false);
   const [genError, setGenError] = useState<string | null>(null);
   const [loadingAction, setLoadingAction] = useState<string | null>(null);
@@ -80,6 +109,45 @@ export default function App() {
   const [userLocation, setUserLocation] = useState<{ lat: number; lng: number } | null>(null);
 
   const voice = useVoiceAssistant();
+
+  useEffect(() => {
+    const unsubscribe = onAuthStateChanged(auth, (nextUser) => {
+      setUser(nextUser);
+      setAuthReady(true);
+      if (!nextUser) {
+        setUserProfile(null);
+        setActiveTrip(null);
+        setSavedTrips([]);
+        setActiveView('welcome');
+      }
+    });
+    return unsubscribe;
+  }, []);
+
+  const currentUid = user?.uid ?? null;
+
+  useEffect(() => {
+    if (!authReady || !user || !currentUid) return;
+    let cancelled = false;
+
+    const loadUserAccount = async () => {
+      try {
+        const profile = await ensureUserProfile(user);
+        if (cancelled) return;
+        setUserProfile(profile);
+        const remoteTrips = await loadUserSavedTrips(currentUid);
+        if (cancelled) return;
+        setSavedTrips(remoteTrips);
+      } catch (err) {
+        console.error('Failed to sync account data:', err);
+      }
+    };
+
+    void loadUserAccount();
+    return () => {
+      cancelled = true;
+    };
+  }, [authReady, user, currentUid]);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -95,13 +163,57 @@ export default function App() {
     }
   }, [theme]);
 
-  useEffect(() => {
+  const handleLogin = async (email: string, password: string) => {
+    await signInWithEmailAndPassword(auth, email, password);
+    setActiveView('welcome');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const handleSignup = async (name: string, email: string, password: string) => {
+    const cred = await createUserWithEmailAndPassword(auth, email, password);
+    await updateProfile(cred.user, { displayName: name });
     try {
-      localStorage.setItem(SAVED_TRIPS_KEY, JSON.stringify(savedTrips));
-    } catch {
-      // ignore storage errors
+      const profile = await ensureUserProfile(cred.user, name);
+      setUserProfile(profile);
+    } catch (err) {
+      console.error('Initial profile creation deferred:', err);
     }
-  }, [savedTrips]);
+    try {
+      await sendEmailVerification(cred.user);
+    } catch (err) {
+      console.warn('Could not send verification email:', err);
+    }
+    setActiveView('welcome');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const handleGoogleSignIn = async () => {
+    const cred = await signInWithPopup(auth, googleProvider);
+    try {
+      const profile = await ensureUserProfile(cred.user);
+      setUserProfile(profile);
+    } catch (err) {
+      console.error('Initial Google profile sync deferred:', err);
+    }
+    setActiveView('welcome');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const handleSignOut = async () => {
+    voice.stopSpeaking();
+    await signOut(auth);
+  };
+
+  const handleUpdateUserName = async (nextName: string) => {
+    if (!user) return;
+    const updated = await updateUserDisplayName(user, nextName);
+    setUserProfile((prev) => (prev ? { ...prev, displayName: updated } : prev));
+  };
+
+  const handleResendVerification = async () => {
+    if (!user) return;
+    await sendEmailVerification(user);
+  };
 
   const toggleTheme = () => {
     setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
@@ -119,6 +231,35 @@ export default function App() {
     setGenError(null);
     setActiveView('planner');
     window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const handleMoveChatToPlanner = (payload: {
+    userMessage?: string;
+    assistantMessage: string;
+    earlierMessages?: Array<{ role: 'user' | 'assistant'; content: string }>;
+    places?: PlaceItem[];
+  }) => {
+    const base = activeTrip?.form ?? formPreset;
+    const { form: extractedForm } = extractTripPlanFromConversation({
+      userMessage: payload.userMessage,
+      assistantMessage: payload.assistantMessage,
+      earlierMessages: payload.earlierMessages,
+      baseForm: base,
+      detectedPlaces: payload.places,
+    });
+    const nextForm = ensureOriginForAutoPlan(extractedForm);
+    setFormPreset(nextForm);
+    setFormKey((k) => k + 1);
+    setGenError(null);
+    setVoiceOpen(false);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+
+    if (canAutoGenerateTrip(nextForm)) {
+      setActiveView('dashboard');
+      void handleGenerateTrip(nextForm);
+    } else {
+      setActiveView('planner');
+    }
   };
 
   const handleGenerateTrip = async (data: TripFormData) => {
@@ -146,6 +287,16 @@ export default function App() {
       setFormPreset(data);
       setActiveView('dashboard');
       window.scrollTo({ top: 0, behavior: 'smooth' });
+
+      // Track total plans made in user's profile
+      if (user) {
+        setUserProfile((prev) =>
+          prev ? { ...prev, plansCount: prev.plansCount + 1 } : prev
+        );
+        incrementUserPlansCount(user.uid).catch((err) => {
+          console.error('Could not increment plansCount:', err);
+        });
+      }
     } catch (err) {
       setGenError(err instanceof Error ? err.message : 'Network error generating trip.');
     } finally {
@@ -154,14 +305,30 @@ export default function App() {
   };
 
   const handleSaveTrip = (trip: GeneratedTrip) => {
-    setSavedTrips((prev) => {
-      if (prev.some((t) => t.id === trip.id)) return prev;
-      return [trip, ...prev].slice(0, 25);
-    });
+    const alreadySaved = savedTrips.some((t) => t.id === trip.id);
+    if (alreadySaved) return;
+    setSavedTrips((prev) => [trip, ...prev].slice(0, 25));
+    if (user) {
+      setUserProfile((prev) =>
+        prev ? { ...prev, savedPlansCount: prev.savedPlansCount + 1 } : prev
+      );
+      saveTripToFirestore(user.uid, trip, false).catch((err) => {
+        console.error('Failed to save trip to Firestore:', err);
+      });
+    }
   };
 
   const handleDeleteSaved = (id: string) => {
+    const existed = savedTrips.some((t) => t.id === id);
     setSavedTrips((prev) => prev.filter((t) => t.id !== id));
+    if (user && existed) {
+      setUserProfile((prev) =>
+        prev ? { ...prev, savedPlansCount: Math.max(0, prev.savedPlansCount - 1) } : prev
+      );
+      deleteTripFromFirestore(user.uid, id).catch((err) => {
+        console.error('Failed to delete trip from Firestore:', err);
+      });
+    }
   };
 
   const handleDownloadTrip = (trip: GeneratedTrip) => {
@@ -301,7 +468,151 @@ export default function App() {
     });
   };
 
+  const handleWeatherLoaded = (weather: WeatherData, indoorPlaces?: PlaceItem[]) => {
+    setActiveTrip((prev) => {
+      if (!prev) return prev;
+      return {
+        ...prev,
+        weather,
+        indoorAlternatives:
+          indoorPlaces && indoorPlaces.length > 0 ? indoorPlaces : prev.indoorAlternatives,
+        originalItinerary: prev.originalItinerary ?? prev.itinerary,
+      };
+    });
+  };
+
+  const handleKeepOriginalPlan = () => {
+    setActiveTrip((prev) => {
+      if (!prev) return prev;
+      return {
+        ...prev,
+        itinerary: prev.originalItinerary ?? prev.itinerary,
+        usingAlternativePlan: false,
+        weatherPlanDecision: 'kept_original',
+      };
+    });
+  };
+
+  const handleApplyAlternativePlan = (data: {
+    alternativeItinerary: GeneratedTrip['itinerary'];
+    indoorPlaces: PlaceItem[];
+    analysis: RainImpactAnalysis;
+    weather: WeatherData;
+  }) => {
+    setActiveTrip((prev) => {
+      if (!prev) return prev;
+      const original = prev.originalItinerary ?? prev.itinerary;
+      return {
+        ...prev,
+        originalItinerary: original,
+        alternativeItinerary: data.alternativeItinerary,
+        itinerary: data.alternativeItinerary,
+        indoorAlternatives: data.indoorPlaces,
+        rainPlanAnalysis: data.analysis,
+        weather: data.weather,
+        usingAlternativePlan: true,
+        weatherPlanDecision: 'switched_indoor',
+      };
+    });
+  };
+
+  const handleTogglePlanVersion = (useAlternative: boolean) => {
+    setActiveTrip((prev) => {
+      if (!prev) return prev;
+      const target = useAlternative
+        ? prev.alternativeItinerary ?? prev.itinerary
+        : prev.originalItinerary ?? prev.itinerary;
+      return {
+        ...prev,
+        itinerary: target,
+        usingAlternativePlan: useAlternative,
+        weatherPlanDecision: useAlternative ? 'switched_indoor' : 'kept_original',
+      };
+    });
+  };
+
+  const handleUpdateDayPlan = (updatedDay: DayPlan) => {
+    setActiveTrip((prev) => {
+      if (!prev) return prev;
+      const nextItinerary = replaceDayInItinerary(prev.itinerary, updatedDay);
+      const updatedTrip: GeneratedTrip = {
+        ...prev,
+        itinerary: nextItinerary,
+      };
+      const isSavedTrip = savedTrips.some((t) => t.id === updatedTrip.id);
+      if (isSavedTrip) {
+        setSavedTrips((saved) =>
+          saved.map((t) => (t.id === updatedTrip.id ? updatedTrip : t))
+        );
+        if (user) {
+          saveTripToFirestore(user.uid, updatedTrip, true).catch((err) => {
+            console.error('Failed to sync updated day plan:', err);
+          });
+        }
+      }
+      return updatedTrip;
+    });
+  };
+
+  const handlePlacesDiscovered = (places: PlaceItem[]) => {
+    setActiveTrip((prev) => {
+      if (!prev) return prev;
+      const newHotels = places.filter((p) => p.category === 'hotel');
+      const newRestaurants = places.filter((p) => p.category === 'restaurant');
+      const newAttractions = places.filter(
+        (p) => p.category === 'attraction' || p.category === 'sightseeing'
+      );
+      return {
+        ...prev,
+        hotels: newHotels.length > 0 ? newHotels : prev.hotels,
+        restaurants: newRestaurants.length > 0 ? newRestaurants : prev.restaurants,
+        attractions: newAttractions.length > 0 ? newAttractions : prev.attractions,
+      };
+    });
+  };
+
   const isCurrentSaved = activeTrip ? savedTrips.some((t) => t.id === activeTrip.id) : false;
+
+  const resolvedProfile: UserProfileRecord | null = user
+    ? userProfile ?? {
+        uid: user.uid,
+        displayName: user.displayName || user.email?.split('@')[0] || 'Traveller',
+        email: user.email || '',
+        photoURL: user.photoURL || undefined,
+        provider: user.providerData.some((p) => p.providerId === 'google.com')
+          ? 'google'
+          : 'password',
+        plansCount: savedTrips.length,
+        savedPlansCount: savedTrips.length,
+      }
+    : null;
+
+  const totalPlansMade = Math.max(resolvedProfile?.plansCount ?? 0, savedTrips.length);
+
+  if (!authReady) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-[#F7F7F7] dark:bg-[#101010] text-neutral-600 dark:text-neutral-300">
+        <div className="flex items-center gap-3 text-sm font-medium">
+          <Loader2 className="w-5 h-5 animate-spin text-[#FF0000]" />
+          Loading your account…
+        </div>
+      </div>
+    );
+  }
+
+  if (!user || !resolvedProfile) {
+    return (
+      <ErrorBoundary>
+        <AuthPage
+          onLogin={handleLogin}
+          onSignup={handleSignup}
+          onGoogleSignIn={handleGoogleSignIn}
+          theme={theme}
+          onToggleTheme={toggleTheme}
+        />
+      </ErrorBoundary>
+    );
+  }
 
   const content = (
     <div className="min-h-screen flex flex-col bg-[#F7F7F7] dark:bg-[#101010] text-[#0A0A0A] dark:text-white transition-colors duration-200">
@@ -315,6 +626,10 @@ export default function App() {
         onOpenVoice={() => setVoiceOpen(true)}
         hasTrip={Boolean(activeTrip)}
         savedCount={savedTrips.length}
+        userName={resolvedProfile.displayName}
+        userEmail={resolvedProfile.email}
+        userPhotoUrl={resolvedProfile.photoURL}
+        plansCount={totalPlansMade}
       />
 
       <div className="flex-1">
@@ -324,9 +639,26 @@ export default function App() {
             onPlanTrip={handlePlanTrip}
             onOpenVoice={() => setVoiceOpen(true)}
             onExploreMap={() => setActiveView('dashboard')}
+            onOpenMst={() => {
+              setActiveView('mst');
+              window.scrollTo({ top: 0, behavior: 'smooth' });
+            }}
+            onOpenProfile={() => {
+              setActiveView('profile');
+              window.scrollTo({ top: 0, behavior: 'smooth' });
+            }}
             theme={theme}
             onToggleTheme={toggleTheme}
             mapsAvailable={Boolean(MAPS_API_KEY)}
+            userName={resolvedProfile.displayName}
+            plansCount={totalPlansMade}
+            activeTrip={activeTrip}
+            userLocation={userLocation}
+            voiceState={voice.voiceState}
+            onSpeakText={voice.speakText}
+            onStopSpeaking={voice.stopSpeaking}
+            onMoveToFullPlanner={handleMoveChatToPlanner}
+            onPlacesDiscovered={handlePlacesDiscovered}
           />
         )}
 
@@ -359,6 +691,22 @@ export default function App() {
             mapsApiKeyAvailable={Boolean(MAPS_API_KEY)}
             theme={theme}
             onRouteComputed={handleRouteComputed}
+            onWeatherLoaded={handleWeatherLoaded}
+            onKeepOriginalPlan={handleKeepOriginalPlan}
+            onApplyAlternativePlan={handleApplyAlternativePlan}
+            onTogglePlanVersion={handleTogglePlanVersion}
+            onUpdateDayPlan={handleUpdateDayPlan}
+            isGenerating={isGenerating}
+            generatingForm={formPreset}
+            generationError={genError}
+          />
+        )}
+
+        {activeView === 'mst' && (
+          <MstRoutePanel
+            trip={activeTrip}
+            standalone
+            onPlanTrip={() => handlePlanTrip()}
           />
         )}
 
@@ -374,29 +722,114 @@ export default function App() {
             onPlanNew={() => handlePlanTrip()}
           />
         )}
+
+        {activeView === 'profile' && (
+          <ProfilePage
+            profile={resolvedProfile}
+            emailVerified={user.emailVerified}
+            savedTrips={savedTrips}
+            onUpdateName={handleUpdateUserName}
+            onResendVerification={handleResendVerification}
+            onSignOut={handleSignOut}
+            onLoadTrip={(trip) => {
+              setActiveTrip(trip);
+              setActiveView('dashboard');
+              window.scrollTo({ top: 0, behavior: 'smooth' });
+            }}
+            onDownloadTrip={handleDownloadTrip}
+            onDeleteTrip={handleDeleteSaved}
+            onPlanNew={() => handlePlanTrip()}
+            onOpenChat={() => setVoiceOpen(true)}
+          />
+        )}
       </div>
 
-      {/* Quiet Footer */}
+      {/* Footer with Team Logic Legends */}
       <footer className="border-t border-neutral-200 dark:border-[#222222] bg-white dark:bg-[#0A0A0A] mt-16">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-6 flex flex-col sm:flex-row items-center justify-between gap-4 text-xs text-neutral-600 dark:text-neutral-400">
-          <p>AI Smart Trip Planner · Your Journey, Your Plan, Your AI Travel Assistant.</p>
-          <div className="flex items-center gap-4">
-            <button
-              type="button"
-              onClick={toggleTheme}
-              className="inline-flex items-center gap-1.5 hover:text-neutral-950 dark:hover:text-white transition-colors cursor-pointer"
-            >
-              {theme === 'dark' ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
-              {theme === 'dark' ? 'Light Mode' : 'Dark Mode'}
-            </button>
-            <a
-              href="https://cloud.google.com/maps-platform/terms?utm_campaign=gmp_mcp_codeassist_v1_aistudio"
-              target="_blank"
-              rel="noopener noreferrer"
-              className="hover:text-neutral-950 dark:hover:text-white transition-colors"
-            >
-              Maps Terms
-            </a>
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 space-y-6 text-xs text-neutral-600 dark:text-neutral-400">
+          <div className="space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2.5">
+                <span
+                  aria-hidden="true"
+                  className="inline-block w-2 h-2 rounded-full bg-gradient-to-br from-[#FF2A2A] via-[#E60000] to-[#8F0000] shadow-[0_0_8px_rgba(255,0,0,0.7)]"
+                />
+                <span className="font-display text-sm sm:text-base font-bold tracking-tight text-neutral-950 dark:text-white">
+                  Logic Legends
+                </span>
+                <span className="text-[11px] uppercase tracking-[0.2em] font-medium text-[#DC0000] dark:text-[#FF4A4A]">
+                  Team
+                </span>
+              </div>
+              <span className="text-[11px] text-neutral-500 dark:text-neutral-500">
+                4 Contributors
+              </span>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+              {[
+                {
+                  name: 'Pothuri sasikanth',
+                  meta: '25471A4488 · Data Science - B',
+                  email: 'sasikanth449@gmail.com',
+                },
+                {
+                  name: 'Landa Lakshmana Raju',
+                  meta: '26475A4212 · Aiml - B',
+                  email: 'landalakshmanaraju5@gmail.com',
+                },
+                {
+                  name: 'Pasam Jaswanthi Reddy',
+                  meta: '25471A4632 · Cys - A',
+                  email: 'jaswanthipasam562@gmail.com',
+                },
+                {
+                  name: 'Sk.Abzalazees',
+                  meta: '26475A4213 · Aiml - B',
+                  email: 'abzalazees152@gmail.com',
+                },
+              ].map((member) => (
+                <div
+                  key={member.email}
+                  className="rounded-xl border border-neutral-200 dark:border-[#242424] bg-neutral-50/80 dark:bg-[#141414] px-4 py-3 hover:border-[#FF0000]/60 transition-colors"
+                >
+                  <p className="font-display text-xs font-semibold text-neutral-950 dark:text-white leading-snug">
+                    {member.name}
+                  </p>
+                  <p className="mt-1 text-[11px] font-mono text-neutral-600 dark:text-neutral-400">
+                    {member.meta}
+                  </p>
+                  <a
+                    href={`mailto:${member.email}`}
+                    className="mt-1 block text-[11px] text-[#DC0000] dark:text-[#FF5555] hover:underline truncate"
+                  >
+                    {member.email}
+                  </a>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          <div className="pt-5 border-t border-neutral-200 dark:border-[#222222] flex flex-col sm:flex-row items-center justify-between gap-4">
+            <p>AI Smart Trip Planner · Your Journey, Your Plan, Your AI Travel Assistant.</p>
+            <div className="flex items-center gap-4">
+              <button
+                type="button"
+                onClick={toggleTheme}
+                className="inline-flex items-center gap-1.5 hover:text-neutral-950 dark:hover:text-white transition-colors cursor-pointer"
+              >
+                {theme === 'dark' ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
+                {theme === 'dark' ? 'Light Mode' : 'Dark Mode'}
+              </button>
+              <a
+                href="https://cloud.google.com/maps-platform/terms?utm_campaign=gmp_mcp_codeassist_v1_aistudio"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="hover:text-neutral-950 dark:hover:text-white transition-colors"
+              >
+                Maps Terms
+              </a>
+            </div>
           </div>
         </div>
       </footer>
@@ -408,8 +841,8 @@ export default function App() {
         userLocation={userLocation}
         voiceState={voice.voiceState}
         voiceError={voice.voiceError}
+        speechSupported={voice.speechSupported}
         activeEngineLabel={voice.activeEngineLabel}
-        elevenLabsConfigured={voice.voiceStatus.elevenLabsConfigured}
         geminiSpeechConfigured={voice.voiceStatus.geminiSpeechConfigured}
         onStartListening={voice.startListening}
         onStopListening={voice.stopListening}
@@ -418,38 +851,26 @@ export default function App() {
         onReplayLast={voice.replayLast}
         hasLastSpoken={Boolean(voice.lastSpokenText)}
         onClearVoiceError={voice.clearError}
-        onPlacesDiscovered={(places) => {
-          setActiveTrip((prev) => {
-            if (!prev) return prev;
-            const newHotels = places.filter((p) => p.category === 'hotel');
-            const newRestaurants = places.filter((p) => p.category === 'restaurant');
-            const newAttractions = places.filter(
-              (p) => p.category === 'attraction' || p.category === 'sightseeing'
-            );
-            return {
-              ...prev,
-              hotels: newHotels.length > 0 ? newHotels : prev.hotels,
-              restaurants: newRestaurants.length > 0 ? newRestaurants : prev.restaurants,
-              attractions: newAttractions.length > 0 ? newAttractions : prev.attractions,
-            };
-          });
-        }}
+        onPlacesDiscovered={handlePlacesDiscovered}
+        onMoveToFullPlanner={handleMoveChatToPlanner}
       />
     </div>
   );
 
   if (!MAPS_API_KEY) {
-    return content;
+    return <ErrorBoundary>{content}</ErrorBoundary>;
   }
 
   return (
-    <APIProvider
-      apiKey={MAPS_API_KEY}
-      libraries={['marker', 'places', 'routes']}
-      language="en"
-      region="IN"
-    >
-      {content}
-    </APIProvider>
+    <ErrorBoundary>
+      <APIProvider
+        apiKey={MAPS_API_KEY}
+        libraries={['marker', 'places', 'routes']}
+        language="en"
+        region="IN"
+      >
+        {content}
+      </APIProvider>
+    </ErrorBoundary>
   );
 }

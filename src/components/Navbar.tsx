@@ -1,7 +1,10 @@
 import { useState } from 'react';
 import { Menu, Mic, X } from 'lucide-react';
 
-export type AppView = 'welcome' | 'planner' | 'dashboard' | 'saved';
+import { getInitials } from '../utils/authValidation';
+import { BrandLogo } from './BrandLogo';
+
+export type AppView = 'welcome' | 'planner' | 'dashboard' | 'mst' | 'saved' | 'profile';
 
 interface NavbarProps {
   activeView: AppView;
@@ -9,6 +12,10 @@ interface NavbarProps {
   onOpenVoice: () => void;
   hasTrip: boolean;
   savedCount: number;
+  userName?: string;
+  userEmail?: string;
+  userPhotoUrl?: string;
+  plansCount?: number;
 }
 
 export function Navbar({
@@ -17,6 +24,10 @@ export function Navbar({
   onOpenVoice,
   hasTrip,
   savedCount,
+  userName,
+  userEmail,
+  userPhotoUrl,
+  plansCount = 0,
 }: NavbarProps) {
   const [mobileOpen, setMobileOpen] = useState(false);
 
@@ -24,7 +35,9 @@ export function Navbar({
     { id: 'welcome', label: 'Home' },
     { id: 'planner', label: 'Plan Trip' },
     { id: 'dashboard', label: hasTrip ? 'Trip Plan' : 'Explore Map' },
+    { id: 'mst', label: 'Min Route' },
     { id: 'saved', label: savedCount > 0 ? `Saved (${savedCount})` : 'Saved' },
+    { id: 'profile', label: 'Profile' },
   ];
 
   const handleNav = (id: AppView) => {
@@ -39,23 +52,14 @@ export function Navbar({
         <button
           type="button"
           onClick={() => handleNav('welcome')}
+          aria-label="YatraSaathi AI — Smart Travel Home"
           className="flex items-center gap-2.5 text-left whitespace-nowrap shrink-0 group cursor-pointer"
         >
-          <span className="inline-flex h-8 w-8 items-center justify-center rounded-md bg-[#FF0000] text-white shrink-0 transition-transform duration-150 group-hover:scale-105">
-            <svg viewBox="0 0 24 24" fill="none" className="w-4 h-4" aria-hidden="true">
-              <path
-                d="M12 2C7.86 2 4.5 5.36 4.5 9.5C4.5 14.95 12 22 12 22C12 22 19.5 14.95 19.5 9.5C19.5 5.36 16.14 2 12 2ZM12 12.25C10.48 12.25 9.25 11.02 9.25 9.5C9.25 7.98 10.48 6.75 12 6.75C13.52 6.75 14.75 7.98 14.75 9.5C14.75 11.02 13.52 12.25 12 12.25Z"
-                fill="currentColor"
-              />
-            </svg>
-          </span>
-          <span className="font-display text-lg font-bold tracking-tight text-neutral-950 dark:text-white">
-            YatraSaathi AI Agent
-          </span>
+          <BrandLogo />
         </button>
 
         {/* Zone 2: Concise single-line navigation links */}
-        <nav aria-label="Primary" className="hidden md:flex items-center gap-7 text-sm font-medium">
+        <nav aria-label="Primary" className="hidden md:flex items-center gap-2 text-sm font-medium">
           {links.map((link) => {
             const active = activeView === link.id;
             return (
@@ -63,27 +67,53 @@ export function Navbar({
                 key={link.id}
                 type="button"
                 onClick={() => handleNav(link.id)}
-                className={`relative py-1 whitespace-nowrap shrink-0 transition-colors duration-150 cursor-pointer ${
+                className={`relative px-3.5 py-2 rounded-xl whitespace-nowrap shrink-0 transition-all duration-200 cursor-pointer active:translate-y-0 active:scale-95 ${
                   active
-                    ? 'text-neutral-950 dark:text-white'
-                    : 'text-neutral-600 dark:text-neutral-400 hover:text-neutral-950 dark:hover:text-white'
+                    ? 'bg-gradient-to-br from-[#FF2A2A] via-[#E60000] to-[#8F0000] text-white font-semibold ring-1 ring-white/25 shadow-[0_6px_16px_-4px_rgba(255,0,0,0.6)] -translate-y-0.5 hover:scale-105 hover:shadow-[0_8px_20px_-4px_rgba(255,0,0,0.75)]'
+                    : 'text-neutral-700 dark:text-neutral-300 hover:text-neutral-950 dark:hover:text-white hover:bg-neutral-100 dark:hover:bg-[#1C1C1C] hover:-translate-y-0.5 hover:scale-105 hover:ring-1 hover:ring-[#FF0000]/45 hover:shadow-[0_8px_18px_-6px_rgba(255,0,0,0.45)]'
                 }`}
               >
                 {link.label}
-                {active && (
-                  <span className="absolute left-0 right-0 -bottom-[21px] h-0.5 bg-[#FF0000]" />
-                )}
               </button>
             );
           })}
         </nav>
 
-        {/* Zone 3: Single primary action button */}
+        {/* Zone 3: Voice CTA + User Profile */}
         <div className="flex items-center gap-2 shrink-0">
+          {userName && (
+            <button
+              type="button"
+              onClick={() => handleNav('profile')}
+              aria-label={`Open profile (${plansCount} plans made)`}
+              className={`hidden sm:inline-flex items-center gap-2 pl-1.5 pr-3 py-1 rounded-full border text-xs font-medium transition-colors cursor-pointer ${
+                activeView === 'profile'
+                  ? 'border-[#FF0000] bg-neutral-100 dark:bg-[#1C1C1C] text-neutral-950 dark:text-white'
+                  : 'border-neutral-200 dark:border-[#2E2E2E] text-neutral-700 dark:text-neutral-300 hover:border-[#FF0000]'
+              }`}
+            >
+              {userPhotoUrl ? (
+                <img
+                  src={userPhotoUrl}
+                  alt=""
+                  referrerPolicy="no-referrer"
+                  className="w-6 h-6 rounded-full object-cover"
+                />
+              ) : (
+                <span className="w-6 h-6 rounded-full bg-[#FF0000] text-white text-[10px] font-bold flex items-center justify-center">
+                  {getInitials(userName, userEmail)}
+                </span>
+              )}
+              <span className="max-w-[90px] truncate">{userName.split(' ')[0]}</span>
+              <span className="text-[11px] font-semibold text-[#DC0000] dark:text-[#FF4A4A] tabular-nums">
+                {plansCount}
+              </span>
+            </button>
+          )}
           <button
             type="button"
             onClick={onOpenVoice}
-            className="hidden sm:inline-flex items-center gap-2 px-4 py-2 rounded-md bg-[#FF0000] hover:bg-[#D90000] text-white text-sm font-semibold whitespace-nowrap shrink-0 transition-colors duration-150 cursor-pointer"
+            className="hidden sm:inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-gradient-to-br from-[#FF2A2A] via-[#E60000] to-[#8F0000] text-white text-sm font-semibold whitespace-nowrap shrink-0 ring-1 ring-white/25 shadow-[0_6px_18px_-4px_rgba(255,0,0,0.6)] transition-all duration-200 hover:scale-105 hover:shadow-[0_8px_22px_-3px_rgba(255,0,0,0.75)] cursor-pointer"
           >
             <Mic className="w-4 h-4" />
             Voice Assistant

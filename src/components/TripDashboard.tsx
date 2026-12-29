@@ -7,18 +7,32 @@ import {
   Compass,
   Download,
   ExternalLink,
+  GitBranch,
   Hotel,
   Loader2,
   MapPin,
   Navigation,
+  Pencil,
   RotateCcw,
+  ShieldCheck,
   Square,
   Utensils,
   Volume2,
   Wrench,
 } from 'lucide-react';
 import { MapWorkspace } from './MapWorkspace';
-import type { GeneratedTrip, PlaceItem, ToolCallTrace } from '../types/trip';
+import { WeatherPanel } from './WeatherPanel';
+import { DayPlanEditor } from './DayPlanEditor';
+import { MstRoutePanel } from './MstRoutePanel';
+import type {
+  DayPlan,
+  GeneratedTrip,
+  PlaceItem,
+  RainImpactAnalysis,
+  ToolCallTrace,
+  TripFormData,
+  WeatherData,
+} from '../types/trip';
 import {
   formatDistanceKm,
   formatDuration,
@@ -42,6 +56,19 @@ interface TripDashboardProps {
   mapsApiKeyAvailable: boolean;
   theme: 'dark' | 'light';
   onRouteComputed?: (distanceMeters: number, durationSeconds: number) => void;
+  onWeatherLoaded: (weather: WeatherData, indoorPlaces?: PlaceItem[]) => void;
+  onKeepOriginalPlan: () => void;
+  onApplyAlternativePlan: (data: {
+    alternativeItinerary: GeneratedTrip['itinerary'];
+    indoorPlaces: PlaceItem[];
+    analysis: RainImpactAnalysis;
+    weather: WeatherData;
+  }) => void;
+  onTogglePlanVersion: (useAlternative: boolean) => void;
+  onUpdateDayPlan?: (updatedDay: DayPlan) => void;
+  isGenerating?: boolean;
+  generatingForm?: TripFormData | null;
+  generationError?: string | null;
 }
 
 function PlaceCard({
@@ -144,10 +171,19 @@ export function TripDashboard({
   mapsApiKeyAvailable,
   theme,
   onRouteComputed,
+  onWeatherLoaded,
+  onKeepOriginalPlan,
+  onApplyAlternativePlan,
+  onTogglePlanVersion,
+  onUpdateDayPlan,
+  isGenerating = false,
+  generatingForm = null,
+  generationError = null,
 }: TripDashboardProps) {
-  const [activeTab, setActiveTab] = useState<'itinerary' | 'attractions' | 'hotels' | 'restaurants' | 'expenses'>('itinerary');
+  const [activeTab, setActiveTab] = useState<'itinerary' | 'attractions' | 'hotels' | 'restaurants' | 'mst' | 'expenses'>('itinerary');
   const [selectedPlaceId, setSelectedPlaceId] = useState<string | null>(null);
   const [showToolTrace, setShowToolTrace] = useState(false);
+  const [editingDay, setEditingDay] = useState<number | null>(null);
 
   const allPlaces = useMemo(() => {
     if (!trip) return [];
@@ -158,6 +194,7 @@ export function TripDashboard({
       ...trip.sightseeing,
       ...trip.hotels,
       ...trip.restaurants,
+      ...(trip.indoorAlternatives ?? []),
     ]) {
       if (!seen.has(p.id)) {
         seen.add(p.id);
@@ -173,9 +210,70 @@ export function TripDashboard({
     el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
   };
 
+  if (isGenerating) {
+    const label =
+      generatingForm?.origin && generatingForm?.destination
+        ? `${generatingForm.origin} → ${generatingForm.destination}`
+        : generatingForm?.destination || 'your trip';
+    return (
+      <main className="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8 py-16">
+        <div
+          role="status"
+          aria-live="polite"
+          className="rounded-xl border border-neutral-200 dark:border-[#262626] bg-white dark:bg-[#1C1C1C] p-8 sm:p-10 text-center space-y-5"
+        >
+          <div className="w-12 h-12 rounded-full bg-[#FF0000]/10 dark:bg-[#FF0000]/20 text-[#FF0000] flex items-center justify-center mx-auto">
+            <Loader2 className="w-6 h-6 animate-spin" />
+          </div>
+          <div className="space-y-2">
+            <h1 className="font-display text-2xl sm:text-3xl font-bold tracking-tight text-neutral-950 dark:text-white">
+              Building full trip details
+            </h1>
+            <p className="text-sm text-neutral-600 dark:text-neutral-300 max-w-xl mx-auto">
+              Fetching route, live weather, hotels, restaurants, attractions, and day-by-day plan for{' '}
+              <span className="font-semibold text-neutral-950 dark:text-white">{label}</span>.
+            </p>
+          </div>
+          {generatingForm && (
+            <div className="flex flex-wrap items-center justify-center gap-x-4 gap-y-1 text-xs text-neutral-600 dark:text-neutral-400">
+              <span>
+                {generatingForm.startDate} to {generatingForm.returnDate}
+              </span>
+              <span aria-hidden="true">·</span>
+              <span>
+                {generatingForm.travellers}{' '}
+                {generatingForm.travellers === 1 ? 'Traveller' : 'Travellers'}
+              </span>
+              <span aria-hidden="true">·</span>
+              <span>{formatINR(generatingForm.budget)}</span>
+              <span aria-hidden="true">·</span>
+              <span>{generatingForm.transportation}</span>
+            </div>
+          )}
+        </div>
+      </main>
+    );
+  }
+
   if (!trip) {
     return (
       <main className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-10 space-y-6">
+        {generationError && (
+          <div
+            role="alert"
+            className="rounded-xl border border-red-300 dark:border-red-900/60 bg-red-50 dark:bg-red-950/30 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-sm text-red-800 dark:text-red-200"
+          >
+            <span>{generationError}</span>
+            <button
+              type="button"
+              onClick={onPlanNew}
+              className="px-3.5 py-1.5 rounded-md bg-[#FF0000] hover:bg-[#D90000] text-white text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              Adjust Trip Details
+            </button>
+          </div>
+        )}
+
         <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
           <div>
             <h1 className="font-display text-3xl font-bold tracking-tight text-neutral-950 dark:text-white">
@@ -200,8 +298,7 @@ export function TripDashboard({
             places={[]}
             mapsApiKeyAvailable={mapsApiKeyAvailable}
             theme={theme}
-            onSearchDestination={(q) => void onRefreshCategory('destination', q)}
-            isSearching={loadingAction === 'destination'}
+            defaultDestination="Hyderabad"
           />
         </div>
       </main>
@@ -389,6 +486,17 @@ export function TripDashboard({
           </button>
           <button
             type="button"
+            onClick={() => {
+              setActiveTab('mst');
+              document.getElementById('trip-sections-tabs')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+            }}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-neutral-100 dark:bg-[#121212] hover:bg-neutral-200 dark:hover:bg-[#282828] text-xs font-medium text-[#DC0000] dark:text-[#FF4A4A] cursor-pointer"
+          >
+            <GitBranch className="w-3.5 h-3.5" />
+            Min Route (MST)
+          </button>
+          <button
+            type="button"
             onClick={onPlanNew}
             className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-neutral-100 dark:bg-[#121212] hover:bg-neutral-200 dark:hover:bg-[#282828] text-xs font-medium text-neutral-900 dark:text-neutral-100 cursor-pointer ml-auto"
           >
@@ -402,15 +510,17 @@ export function TripDashboard({
             {actionError}
           </div>
         )}
-
-        {trip.warnings.length > 0 && (
-          <div className="mt-4 p-3 rounded-lg border border-amber-300/70 dark:border-amber-800/50 bg-amber-50/80 dark:bg-amber-950/20 text-xs text-amber-900 dark:text-amber-200 space-y-1">
-            {trip.warnings.map((w, i) => (
-              <p key={i}>{w}</p>
-            ))}
-          </div>
-        )}
       </section>
+
+      {/* Live Weather Forecast & Rain Detection */}
+      <WeatherPanel
+        trip={trip}
+        onWeatherLoaded={onWeatherLoaded}
+        onKeepOriginalPlan={onKeepOriginalPlan}
+        onApplyAlternativePlan={onApplyAlternativePlan}
+        onTogglePlanVersion={onTogglePlanVersion}
+        onShowPlaceOnMap={scrollToMap}
+      />
 
       {/* Interactive Google Map */}
       <section id="trip-map-section">
@@ -423,15 +533,13 @@ export function TripDashboard({
           selectedPlaceId={selectedPlaceId}
           onSelectPlace={(p) => setSelectedPlaceId(p?.id ?? null)}
           onRouteComputed={onRouteComputed}
-          onSearchDestination={(q) => void onRefreshCategory('destination', q)}
-          isSearching={loadingAction === 'destination'}
           mapsApiKeyAvailable={mapsApiKeyAvailable}
           theme={theme}
         />
       </section>
 
       {/* Tab Navigation */}
-      <section>
+      <section id="trip-sections-tabs">
         <div
           role="tablist"
           aria-label="Trip sections"
@@ -443,6 +551,7 @@ export function TripDashboard({
               { id: 'attractions', label: `Attractions (${trip.attractions.length + trip.sightseeing.length})` },
               { id: 'hotels', label: `Hotels (${trip.hotels.length})` },
               { id: 'restaurants', label: `Restaurants (${trip.restaurants.length})` },
+              { id: 'mst', label: 'Min Route (MST)' },
               { id: 'expenses', label: 'Expenses & Tips' },
             ] as const
           ).map((tab) => (
@@ -471,14 +580,46 @@ export function TripDashboard({
                 key={day.day}
                 className="rounded-xl border border-neutral-200 dark:border-[#262626] bg-white dark:bg-[#1C1C1C] overflow-hidden"
               >
-                <div className="px-6 py-4 border-b border-neutral-200 dark:border-[#262626] flex flex-wrap items-baseline justify-between gap-2">
+                <div className="px-6 py-4 border-b border-neutral-200 dark:border-[#262626] flex flex-wrap items-center justify-between gap-2">
                   <h2 className="font-display text-lg font-bold text-neutral-950 dark:text-white">
                     Day {day.day}: {day.theme}
                   </h2>
-                  <span className="text-xs font-mono text-neutral-500 dark:text-neutral-400">
-                    {day.dateLabel}
-                  </span>
+                  <div className="flex items-center gap-3 shrink-0">
+                    <span className="text-xs font-mono text-neutral-500 dark:text-neutral-400">
+                      {day.dateLabel}
+                    </span>
+                    {onUpdateDayPlan && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setEditingDay((curr) => (curr === day.day ? null : day.day))
+                        }
+                        aria-expanded={editingDay === day.day}
+                        className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                          editingDay === day.day
+                            ? 'border-[#FF0000] bg-[#FF0000] text-white'
+                            : 'border-neutral-300 dark:border-[#333333] bg-white dark:bg-[#141414] text-neutral-800 dark:text-neutral-200 hover:border-[#FF0000]'
+                        }`}
+                      >
+                        <Pencil className="w-3 h-3" />
+                        {editingDay === day.day ? 'Close Editor' : 'Change Plan'}
+                      </button>
+                    )}
+                  </div>
                 </div>
+                {editingDay === day.day && onUpdateDayPlan && (
+                  <DayPlanEditor
+                    day={day}
+                    destination={trip.form.destination}
+                    budget={trip.form.budget}
+                    candidatePlaces={allPlaces}
+                    onSave={(updatedDay) => {
+                      onUpdateDayPlan(updatedDay);
+                      setEditingDay(null);
+                    }}
+                    onCancel={() => setEditingDay(null)}
+                  />
+                )}
                 <div className="divide-y divide-neutral-100 dark:divide-[#242424]">
                   {day.activities.map((act, idx) => (
                     <div key={`${day.day}-${idx}`} className="p-5 sm:px-6 grid grid-cols-1 md:grid-cols-12 gap-3 md:gap-6">
@@ -489,11 +630,25 @@ export function TripDashboard({
                         </p>
                       </div>
                       <div className="md:col-span-8">
-                        <h3 className="font-display text-base font-semibold text-neutral-950 dark:text-white">
-                          {act.title}
-                        </h3>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <h3 className="font-display text-base font-semibold text-neutral-950 dark:text-white">
+                            {act.title}
+                          </h3>
+                          {act.isIndoorReplacement && (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#FF0000]/10 border border-[#FF0000]/30 text-[10px] font-semibold uppercase tracking-wide text-[#DC0000] dark:text-[#FF5555]">
+                              <ShieldCheck className="w-3 h-3" />
+                              Indoor Swap
+                            </span>
+                          )}
+                        </div>
                         <p className="text-xs font-medium text-neutral-600 dark:text-neutral-400 mt-0.5">
                           {act.placeName}
+                          {act.replacesActivityTitle ? (
+                            <span className="text-neutral-500 dark:text-neutral-500">
+                              {' '}
+                              · Replaces: {act.replacesActivityTitle}
+                            </span>
+                          ) : null}
                         </p>
                         <p className="text-sm text-neutral-600 dark:text-neutral-300 mt-1.5 leading-relaxed">
                           {act.description}
@@ -555,6 +710,11 @@ export function TripDashboard({
               ))
             )}
           </div>
+        )}
+
+        {/* Min Route (MST) Tab */}
+        {activeTab === 'mst' && (
+          <MstRoutePanel trip={trip} />
         )}
 
         {/* Expenses & Tips Tab */}

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import {
+  ArrowRight,
   ExternalLink,
   Loader2,
   Mic,
@@ -12,8 +13,9 @@ import {
   X,
 } from 'lucide-react';
 import type { ChatMessage, GeneratedTrip, PlaceItem } from '../types/trip';
-import type { VoiceState } from '../hooks/useVoiceAssistant';
+import type { StartListeningCallbacks, VoiceState } from '../hooks/useVoiceAssistant';
 import { sanitizeExternalUrl } from '../utils/tripMath';
+import { prepareTextForSpeech } from '../utils/speechUtils';
 
 interface VoiceAssistantDrawerProps {
   open: boolean;
@@ -22,10 +24,10 @@ interface VoiceAssistantDrawerProps {
   userLocation: { lat: number; lng: number } | null;
   voiceState: VoiceState;
   voiceError: string | null;
+  speechSupported?: boolean;
   activeEngineLabel: string;
-  elevenLabsConfigured: boolean;
   geminiSpeechConfigured?: boolean;
-  onStartListening: (onTranscript: (text: string) => void) => void;
+  onStartListening: (handler: ((text: string) => void) | StartListeningCallbacks) => void;
   onStopListening: () => void;
   onSpeakText: (text: string) => void;
   onStopSpeaking: () => void;
@@ -33,15 +35,12 @@ interface VoiceAssistantDrawerProps {
   hasLastSpoken: boolean;
   onClearVoiceError?: () => void;
   onPlacesDiscovered?: (places: PlaceItem[]) => void;
-}
-
-function cleanTextForSpeech(text: string): string {
-  return text
-    .replace(/\*\*/g, '')
-    .replace(/[*#_`]+/g, '')
-    .replace(/\s+/g, ' ')
-    .trim()
-    .slice(0, 600);
+  onMoveToFullPlanner?: (payload: {
+    userMessage?: string;
+    assistantMessage: string;
+    earlierMessages?: Array<{ role: 'user' | 'assistant'; content: string }>;
+    places?: PlaceItem[];
+  }) => void;
 }
 
 const EXAMPLE_PROMPTS = [
@@ -59,8 +58,8 @@ export function VoiceAssistantDrawer({
   userLocation,
   voiceState,
   voiceError,
+  speechSupported = true,
   activeEngineLabel,
-  elevenLabsConfigured,
   geminiSpeechConfigured,
   onStartListening,
   onStopListening,
@@ -70,6 +69,7 @@ export function VoiceAssistantDrawer({
   hasLastSpoken,
   onClearVoiceError,
   onPlacesDiscovered,
+  onMoveToFullPlanner,
 }: VoiceAssistantDrawerProps) {
   const [messages, setMessages] = useState<ChatMessage[]>([
     {
@@ -83,7 +83,10 @@ export function VoiceAssistantDrawer({
   const [input, setInput] = useState('');
   const [sending, setSending] = useState(false);
   const [autoSpeak, setAutoSpeak] = useState(true);
+  const [transcriptReady, setTranscriptReady] = useState(false);
+  const [speakingMsgId, setSpeakingMsgId] = useState<string | null>(null);
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
+  const inputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     if (open) {
@@ -91,12 +94,22 @@ export function VoiceAssistantDrawer({
     }
   }, [messages, open, sending]);
 
+  useEffect(() => {
+    if (voiceState !== 'speaking' && voiceState !== 'preparing') {
+      setSpeakingMsgId(null);
+    }
+  }, [voiceState]);
+
   if (!open) return null;
 
   const sendMessage = async (textToSend: string) => {
     const clean = textToSend.trim();
     if (!clean || sending) return;
+    if (voiceState === 'listening') {
+      onStopListening();
+    }
     onClearVoiceError?.();
+    setTranscriptReady(false);
 
     const userMsg: ChatMessage = {
       id: `user-${Date.now()}`,
@@ -169,7 +182,8 @@ export function VoiceAssistantDrawer({
         onPlacesDiscovered?.(data.places);
       }
       if (autoSpeak) {
-        onSpeakText(cleanTextForSpeech(data.reply));
+        setSpeakingMsgId(assistantMsg.id);
+        onSpeakText(prepareTextForSpeech(data.reply));
       }
     } catch (err) {
       setMessages((prev) => [
@@ -191,10 +205,27 @@ export function VoiceAssistantDrawer({
     if (voiceState === 'listening') {
       onStopListening();
     } else {
-      onStartListening((transcript) => {
-        void sendMessage(transcript);
+      setTranscriptReady(false);
+      onStartListening({
+        baseInput: input,
+        onInterim: (liveText) => {
+          setInput(liveText);
+        },
+        onFinal: (finalText) => {
+          setInput(finalText);
+          setTranscriptReady(Boolean(finalText.trim()));
+          inputRef.current?.focus();
+        },
       });
     }
+  };
+
+  const handleClose = () => {
+    if (voiceState === 'listening') {
+      onStopListening();
+    }
+    onStopSpeaking();
+    onClose();
   };
 
   return (
@@ -212,21 +243,18 @@ export function VoiceAssistantDrawer({
               AI Voice Assistant
             </h2>
             <p className="text-xs text-neutral-600 dark:text-neutral-400">
-              {elevenLabsConfigured
-                ? 'ElevenLabs voice active'
+              {!speechSupported
+                ? 'Speech input unavailable — use Chrome/Edge or type below'
                 : activeEngineLabel
                   ? `Voice output: ${activeEngineLabel}`
                   : geminiSpeechConfigured
-                    ? 'AI Speech active · Add ELEVENLABS_API_KEY for ElevenLabs'
-                    : 'Browser voice ready · Add ELEVENLABS_API_KEY for ElevenLabs'}
+                    ? 'Gemini voice active'
+                    : 'Browser voice ready'}
             </p>
           </div>
           <button
             type="button"
-            onClick={() => {
-              onStopSpeaking();
-              onClose();
-            }}
+            onClick={handleClose}
             aria-label="Close voice assistant"
             className="p-2 rounded-md hover:bg-neutral-100 dark:hover:bg-[#1E1E1E] text-neutral-700 dark:text-neutral-300 cursor-pointer"
           >
@@ -236,9 +264,11 @@ export function VoiceAssistantDrawer({
 
         {/* Live Voice Status & Wave Strip */}
         <div className="px-5 py-3 border-b border-neutral-200 dark:border-[#242424] bg-neutral-50 dark:bg-[#161616] flex items-center justify-between gap-3">
-          <div className="flex items-center gap-3">
-            {voiceState === 'listening' || voiceState === 'speaking' ? (
-              <div className="flex items-center gap-1 h-5" aria-hidden="true">
+          <div className="flex items-center gap-2.5 min-w-0">
+            {voiceState === 'preparing' ? (
+              <Loader2 className="w-4 h-4 animate-spin text-[#FF0000] shrink-0" aria-hidden="true" />
+            ) : voiceState === 'listening' || voiceState === 'speaking' ? (
+              <div className="flex items-center gap-1 h-5 shrink-0" aria-hidden="true">
                 {[0, 0.15, 0.3, 0.45, 0.2].map((delay, i) => (
                   <span
                     key={i}
@@ -247,19 +277,30 @@ export function VoiceAssistantDrawer({
                   />
                 ))}
               </div>
-            ) : null}
-            <span className="text-xs font-medium text-neutral-700 dark:text-neutral-300">
+            ) : (
+              <span
+                aria-hidden="true"
+                className={`w-2 h-2 rounded-full shrink-0 ${
+                  voiceState === 'error' ? 'bg-amber-500' : 'bg-neutral-400 dark:bg-neutral-600'
+                }`}
+              />
+            )}
+            <span className="text-xs font-medium text-neutral-700 dark:text-neutral-300 truncate">
               {voiceState === 'listening'
-                ? 'Listening… click mic to stop'
+                ? 'Mic ON · Listening…'
                 : voiceState === 'transcribing'
-                  ? 'Transcribing speech…'
-                  : voiceState === 'speaking'
-                    ? 'Speaking response…'
-                    : 'Ready to listen or chat'}
+                  ? 'Processing speech…'
+                  : voiceState === 'preparing'
+                    ? 'Preparing voice output…'
+                    : voiceState === 'speaking'
+                      ? `Speaking via ${activeEngineLabel || 'Browser Voice'}…`
+                      : transcriptReady
+                        ? 'Mic OFF · Speech captured — press Send'
+                        : 'Mic OFF · Ready to listen or chat'}
             </span>
           </div>
 
-          <div className="flex items-center gap-1.5">
+          <div className="flex items-center gap-1.5 shrink-0">
             <label className="inline-flex items-center gap-1.5 text-xs text-neutral-600 dark:text-neutral-400 mr-2 cursor-pointer">
               <input
                 type="checkbox"
@@ -269,7 +310,18 @@ export function VoiceAssistantDrawer({
               />
               Auto-speak
             </label>
-            {voiceState === 'speaking' && (
+            {voiceState === 'listening' && (
+              <button
+                type="button"
+                onClick={onStopListening}
+                aria-label="Stop Listening"
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-[#FF0000] hover:bg-[#D90000] text-white text-xs font-medium cursor-pointer"
+              >
+                <Square className="w-3 h-3 fill-current" />
+                Stop Listening
+              </button>
+            )}
+            {(voiceState === 'speaking' || voiceState === 'preparing') && (
               <button
                 type="button"
                 onClick={onStopSpeaking}
@@ -280,48 +332,106 @@ export function VoiceAssistantDrawer({
                 Stop
               </button>
             )}
-            {hasLastSpoken && voiceState !== 'speaking' && (
-              <button
-                type="button"
-                onClick={onReplayLast}
-                aria-label="Replay response"
-                className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-neutral-300 dark:border-[#333333] text-xs font-medium text-neutral-800 dark:text-neutral-200 hover:border-[#FF0000] cursor-pointer"
-              >
-                <RotateCcw className="w-3 h-3" />
-                Replay
-              </button>
-            )}
+            {hasLastSpoken &&
+              voiceState !== 'speaking' &&
+              voiceState !== 'preparing' &&
+              voiceState !== 'listening' && (
+                <button
+                  type="button"
+                  onClick={onReplayLast}
+                  aria-label="Replay response"
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-neutral-300 dark:border-[#333333] text-xs font-medium text-neutral-800 dark:text-neutral-200 hover:border-[#FF0000] cursor-pointer"
+                >
+                  <RotateCcw className="w-3 h-3" />
+                  Replay
+                </button>
+              )}
           </div>
         </div>
 
         {/* Messages */}
         <div className="flex-1 overflow-y-auto scrollbar-thin px-5 py-4 space-y-4">
-          {messages.map((msg) => (
-            <div
-              key={msg.id}
-              className={`flex flex-col ${msg.role === 'user' ? 'items-end' : 'items-start'}`}
-            >
-              <div
-                className={`max-w-[88%] rounded-xl px-4 py-3 text-sm leading-relaxed ${
-                  msg.role === 'user'
-                    ? 'bg-[#FF0000] text-white'
-                    : msg.error
-                      ? 'bg-red-50 dark:bg-red-950/40 border border-red-300 dark:border-red-900/60 text-red-800 dark:text-red-200'
-                      : 'bg-neutral-100 dark:bg-[#1C1C1C] border border-neutral-200 dark:border-[#2A2A2A] text-neutral-900 dark:text-neutral-100'
-                }`}
-              >
-                <p className="whitespace-pre-wrap">{msg.content}</p>
+          {messages.map((msg, idx) => {
+            const previousUserMessage =
+              msg.role === 'assistant'
+                ? [...messages.slice(0, idx)].reverse().find((m) => m.role === 'user')?.content
+                : undefined;
 
-                {msg.role === 'assistant' && !msg.error && msg.id !== 'welcome-msg' && (
-                  <button
-                    type="button"
-                    onClick={() => onSpeakText(cleanTextForSpeech(msg.content))}
-                    className="mt-2 inline-flex items-center gap-1 text-xs font-medium text-[#DC0000] dark:text-[#FF4A4A] hover:underline cursor-pointer"
-                  >
-                    <Volume2 className="w-3.5 h-3.5" />
-                    Speak Response
-                  </button>
-                )}
+            return (
+              <div
+                key={msg.id}
+                className={`flex flex-col ${msg.role === 'user' ? 'items-end' : 'items-start'}`}
+              >
+                <div
+                  className={`max-w-[88%] rounded-xl px-4 py-3 text-sm leading-relaxed ${
+                    msg.role === 'user'
+                      ? 'bg-[#FF0000] text-white'
+                      : msg.error
+                        ? 'bg-red-50 dark:bg-red-950/40 border border-red-300 dark:border-red-900/60 text-red-800 dark:text-red-200'
+                        : 'bg-neutral-100 dark:bg-[#1C1C1C] border border-neutral-200 dark:border-[#2A2A2A] text-neutral-900 dark:text-neutral-100'
+                  }`}
+                >
+                  <p className="whitespace-pre-wrap">{msg.content}</p>
+
+                  {msg.role === 'assistant' && !msg.error && msg.id !== 'welcome-msg' && (
+                    <div className="mt-3 flex flex-wrap items-center gap-2.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (
+                            speakingMsgId === msg.id &&
+                            (voiceState === 'speaking' || voiceState === 'preparing')
+                          ) {
+                            onStopSpeaking();
+                          } else {
+                            setSpeakingMsgId(msg.id);
+                            onSpeakText(prepareTextForSpeech(msg.content));
+                          }
+                        }}
+                        className="inline-flex items-center gap-1 text-xs font-medium text-[#DC0000] dark:text-[#FF4A4A] hover:underline cursor-pointer"
+                      >
+                        {speakingMsgId === msg.id &&
+                        (voiceState === 'speaking' || voiceState === 'preparing') ? (
+                          <>
+                            <Square className="w-3 h-3 fill-current" />
+                            {voiceState === 'preparing' ? 'Preparing…' : 'Stop Speaking'}
+                          </>
+                        ) : (
+                          <>
+                            <Volume2 className="w-3.5 h-3.5" />
+                            Speak Response
+                          </>
+                        )}
+                      </button>
+
+                      {onMoveToFullPlanner && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (voiceState === 'listening') {
+                              onStopListening();
+                            }
+                            onStopSpeaking();
+                            const earlierMessages = messages
+                              .slice(0, idx)
+                              .filter((m) => m.id !== 'welcome-msg' && !m.error)
+                              .map((m) => ({ role: m.role, content: m.content }));
+                            onMoveToFullPlanner({
+                              userMessage: previousUserMessage,
+                              assistantMessage: msg.content,
+                              earlierMessages,
+                              places: msg.places,
+                            });
+                          }}
+                          title="Move to the main page and generate full trip details from this plan"
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-gradient-to-br from-[#FF2A2A] via-[#E60000] to-[#8F0000] text-white text-xs font-semibold ring-1 ring-white/25 shadow-[0_6px_16px_-4px_rgba(255,0,0,0.55)] transition-all duration-200 hover:scale-[1.03] hover:shadow-[0_8px_20px_-4px_rgba(255,0,0,0.75)] active:scale-95 cursor-pointer"
+                        >
+                          Plan Full Details
+                          <ArrowRight className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  )}
 
                 {msg.toolTrace && msg.toolTrace.length > 0 && (
                   <div className="mt-2.5 pt-2 border-t border-neutral-200 dark:border-[#2E2E2E] space-y-1">
@@ -362,7 +472,8 @@ export function VoiceAssistantDrawer({
                 )}
               </div>
             </div>
-          ))}
+            );
+          })}
 
           {sending && (
             <div className="flex items-center gap-2 text-xs text-neutral-500 dark:text-neutral-400">
@@ -421,6 +532,14 @@ export function VoiceAssistantDrawer({
             onClick={handleMicToggle}
             disabled={voiceState === 'transcribing' || sending}
             aria-label={voiceState === 'listening' ? 'Stop Listening' : 'Start Voice Assistant'}
+            aria-pressed={voiceState === 'listening'}
+            title={
+              !speechSupported
+                ? 'Speech recognition requires Google Chrome or Microsoft Edge'
+                : voiceState === 'listening'
+                  ? 'Microphone ON — click to stop listening'
+                  : 'Microphone OFF — click to speak'
+            }
             className={`inline-flex items-center justify-center w-11 h-11 rounded-full shrink-0 transition-colors cursor-pointer disabled:opacity-50 ${
               voiceState === 'listening'
                 ? 'bg-[#FF0000] text-white ring-4 ring-[#FF0000]/30'
@@ -435,10 +554,18 @@ export function VoiceAssistantDrawer({
           </button>
 
           <input
+            ref={inputRef}
             type="text"
             value={input}
-            onChange={(e) => setInput(e.target.value)}
-            placeholder="Ask about trips, hotels, routes, or costs…"
+            onChange={(e) => {
+              setInput(e.target.value);
+              setTranscriptReady(false);
+            }}
+            placeholder={
+              voiceState === 'listening'
+                ? 'Listening… speak now'
+                : 'Ask about trips, hotels, routes, or costs…'
+            }
             aria-label="Message AI travel assistant"
             className="flex-1 px-4 py-2.5 rounded-lg border border-neutral-300 dark:border-[#303030] bg-neutral-50 dark:bg-[#171717] text-sm text-neutral-950 dark:text-white focus:border-[#FF0000]"
           />

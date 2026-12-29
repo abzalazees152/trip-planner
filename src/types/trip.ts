@@ -40,6 +40,8 @@ export interface PlaceItem {
   directionsUri?: string;
   primaryType?: string;
   openNow?: boolean;
+  openingHours?: string[];
+  websiteUri?: string;
   summary?: string;
 }
 
@@ -60,7 +62,7 @@ export interface RouteInfo {
   encodedPolyline?: string;
   steps?: RouteStep[];
   tollInfo?: string;
-  source: 'google_routes_api' | 'client_sdk' | 'unavailable';
+  source: 'google_routes_api' | 'osrm' | 'client_sdk' | 'unavailable';
 }
 
 export interface ExpenseBreakdown {
@@ -86,6 +88,81 @@ export interface ItineraryActivity {
   estimatedDuration: string;
   estimatedCostINR: number;
   category: 'attraction' | 'food' | 'shopping' | 'nature' | 'history' | 'hotel' | 'transit';
+  isIndoorReplacement?: boolean;
+  replacesActivityTitle?: string;
+}
+
+export type WeatherConditionKind =
+  | 'sunny'
+  | 'partly_cloudy'
+  | 'cloudy'
+  | 'fog'
+  | 'rain'
+  | 'heavy_rain'
+  | 'thunderstorm'
+  | 'snow';
+
+export interface CurrentWeather {
+  temperatureC: number;
+  feelsLikeC?: number;
+  humidity: number;
+  windSpeedKmh: number;
+  rainProbability: number;
+  condition: string;
+  conditionKind: WeatherConditionKind;
+  weatherCode?: number;
+  observedAt: string;
+}
+
+export interface DailyWeatherForecast {
+  date: string;
+  dayLabel: string;
+  tempMinC: number;
+  tempMaxC: number;
+  rainProbability: number;
+  precipitationMm: number;
+  humidity: number;
+  windSpeedKmh: number;
+  condition: string;
+  conditionKind: WeatherConditionKind;
+  weatherCode?: number;
+  isRainy: boolean;
+  isHeavyRain: boolean;
+}
+
+export interface WeatherAlertInfo {
+  level: 'none' | 'rain' | 'heavy_rain';
+  title: string;
+  message: string;
+  affectedDates: string[];
+  maxRainProbability: number;
+}
+
+export interface WeatherData {
+  destination: string;
+  location: LatLng;
+  source: 'openweathermap' | 'open_meteo';
+  fetchedAt: string;
+  current: CurrentWeather;
+  forecast5Day: DailyWeatherForecast[];
+  travelDateForecasts: DailyWeatherForecast[];
+  outsideForecastWindow: boolean;
+  rainAlert: WeatherAlertInfo;
+}
+
+export interface RainAffectedActivity {
+  day: number;
+  dateLabel: string;
+  timeOfDay: ItineraryActivity['timeOfDay'];
+  title: string;
+  placeName: string;
+  reason: string;
+}
+
+export interface RainImpactAnalysis {
+  affectedDays: number[];
+  affectedActivities: RainAffectedActivity[];
+  summary: string;
 }
 
 export interface DayPlan {
@@ -132,6 +209,13 @@ export interface GeneratedTrip {
   };
   toolTrace: ToolCallTrace[];
   warnings: string[];
+  weather?: WeatherData | null;
+  indoorAlternatives?: PlaceItem[];
+  originalItinerary?: DayPlan[];
+  alternativeItinerary?: DayPlan[];
+  usingAlternativePlan?: boolean;
+  rainPlanAnalysis?: RainImpactAnalysis | null;
+  weatherPlanDecision?: 'pending' | 'kept_original' | 'switched_indoor';
 }
 
 export interface ChatMessage {
@@ -152,8 +236,6 @@ export interface McpToolMeta {
 }
 
 export interface VoiceStatus {
-  elevenLabsConfigured: boolean;
   geminiSpeechConfigured: boolean;
-  preferredEngine: 'elevenlabs' | 'gemini' | 'browser';
-  voiceId?: string;
+  preferredEngine: 'gemini' | 'browser';
 }

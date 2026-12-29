@@ -1,0 +1,236 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string &&
+        id.size() >= 1 &&
+        id.size() <= 128 &&
+        id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll([
+          'uid',
+          'displayName',
+          'email',
+          'provider',
+          'plansCount',
+          'savedPlansCount',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'uid',
+          'displayName',
+          'email',
+          'photoURL',
+          'provider',
+          'plansCount',
+          'savedPlansCount',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.uid is string &&
+        data.uid == userId &&
+        data.uid == request.auth.uid &&
+        data.uid.size() >= 1 &&
+        data.uid.size() <= 128 &&
+        data.uid.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.displayName is string &&
+        data.displayName.size() >= 1 &&
+        data.displayName.size() <= 80 &&
+        data.email is string &&
+        data.email.size() >= 3 &&
+        data.email.size() <= 160 &&
+        (!('photoURL' in data) || (data.photoURL is string && data.photoURL.size() <= 500)) &&
+        data.provider is string &&
+        data.provider in ['google', 'password'] &&
+        data.plansCount is number &&
+        data.plansCount >= 0 &&
+        data.plansCount <= 100000 &&
+        data.savedPlansCount is number &&
+        data.savedPlansCount >= 0 &&
+        data.savedPlansCount <= 10000 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidSavedTrip(data, userId, tripId) {
+      return data.keys().hasAll([
+          'id',
+          'ownerId',
+          'title',
+          'origin',
+          'destination',
+          'startDate',
+          'returnDate',
+          'days',
+          'travellers',
+          'budget',
+          'transportation',
+          'estimatedTotal',
+          'summary',
+          'tripData',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id',
+          'ownerId',
+          'title',
+          'origin',
+          'destination',
+          'startDate',
+          'returnDate',
+          'days',
+          'travellers',
+          'budget',
+          'transportation',
+          'estimatedTotal',
+          'summary',
+          'tripData',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.id is string &&
+        data.id == tripId &&
+        data.id.size() >= 1 &&
+        data.id.size() <= 128 &&
+        data.id.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.ownerId is string &&
+        data.ownerId == userId &&
+        data.ownerId == request.auth.uid &&
+        data.ownerId.size() >= 1 &&
+        data.ownerId.size() <= 128 &&
+        data.ownerId.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.title is string &&
+        data.title.size() >= 1 &&
+        data.title.size() <= 180 &&
+        data.origin is string &&
+        data.origin.size() >= 1 &&
+        data.origin.size() <= 120 &&
+        data.destination is string &&
+        data.destination.size() >= 1 &&
+        data.destination.size() <= 120 &&
+        data.startDate is string &&
+        data.startDate.size() >= 4 &&
+        data.startDate.size() <= 20 &&
+        data.returnDate is string &&
+        data.returnDate.size() >= 4 &&
+        data.returnDate.size() <= 20 &&
+        data.days is number &&
+        data.days >= 1 &&
+        data.days <= 31 &&
+        data.travellers is number &&
+        data.travellers >= 1 &&
+        data.travellers <= 50 &&
+        data.budget is number &&
+        data.budget >= 0 &&
+        data.budget <= 100000000 &&
+        data.transportation is string &&
+        data.transportation.size() >= 1 &&
+        data.transportation.size() <= 40 &&
+        data.estimatedTotal is number &&
+        data.estimatedTotal >= 0 &&
+        data.estimatedTotal <= 100000000 &&
+        data.summary is string &&
+        data.summary.size() <= 1200 &&
+        data.tripData is map &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // Private User Profile & Plan Counters (PII isolated to owner only; list disallowed)
+    match /users/{userId} {
+      allow get: if isOwner(userId) && isValidId(userId);
+      allow list: if false;
+
+      allow create: if isOwner(userId) &&
+        isValidId(userId) &&
+        isValidUserProfile(incoming(), userId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        incoming().plansCount == 0 &&
+        incoming().savedPlansCount == 0;
+
+      allow update: if isOwner(userId) &&
+        isValidId(userId) &&
+        isValidUserProfile(incoming(), userId) &&
+        incoming().uid == existing().uid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          // Action: Update display name / avatar
+          incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'updatedAt']) ||
+          // Action: Record generated trip plan count increment
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly(['plansCount', 'updatedAt']) &&
+            incoming().plansCount == existing().plansCount + 1
+          ) ||
+          // Action: Update saved plans counter
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly(['savedPlansCount', 'updatedAt']) &&
+            (incoming().savedPlansCount == existing().savedPlansCount + 1 ||
+             incoming().savedPlansCount == existing().savedPlansCount - 1 ||
+             incoming().savedPlansCount == existing().savedPlansCount)
+          )
+        );
+
+      allow delete: if false;
+
+      // Saved Trips Subcollection owned strictly by userId
+      match /trips/{tripId} {
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(tripId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+
+        allow create: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(tripId) &&
+          isValidSavedTrip(incoming(), userId, tripId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          exists(/databases/$(database)/documents/users/$(userId));
+
+        allow update: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(tripId) &&
+          isValidSavedTrip(incoming(), userId, tripId) &&
+          incoming().id == existing().id &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'title',
+            'summary',
+            'estimatedTotal',
+            'tripData',
+            'updatedAt'
+          ]);
+
+        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(tripId);
+      }
+    }
+  }
+}

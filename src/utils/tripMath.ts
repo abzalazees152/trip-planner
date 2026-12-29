@@ -39,6 +39,38 @@ export function formatINR(amount: number): string {
   }).format(safe);
 }
 
+export function calculateStraightLineKm(
+  a: { lat: number; lng: number },
+  b: { lat: number; lng: number }
+): number {
+  const toRad = (deg: number) => (deg * Math.PI) / 180;
+  const R = 6371;
+  const dLat = toRad(b.lat - a.lat);
+  const dLng = toRad(b.lng - a.lng);
+  const sinLat = Math.sin(dLat / 2);
+  const sinLng = Math.sin(dLng / 2);
+  const h =
+    sinLat * sinLat + Math.cos(toRad(a.lat)) * Math.cos(toRad(b.lat)) * sinLng * sinLng;
+  return R * 2 * Math.atan2(Math.sqrt(h), Math.sqrt(1 - h));
+}
+
+export function formatPriceLevel(level?: string): string | null {
+  switch (level) {
+    case 'PRICE_LEVEL_FREE':
+      return 'Free';
+    case 'PRICE_LEVEL_INEXPENSIVE':
+      return '₹ · Budget';
+    case 'PRICE_LEVEL_MODERATE':
+      return '₹₹ · Moderate';
+    case 'PRICE_LEVEL_EXPENSIVE':
+      return '₹₹₹ · Upscale';
+    case 'PRICE_LEVEL_VERY_EXPENSIVE':
+      return '₹₹₹₹ · Luxury';
+    default:
+      return null;
+  }
+}
+
 export function formatDistanceKm(distanceMeters: number): string {
   if (!Number.isFinite(distanceMeters) || distanceMeters <= 0) {
     return '0 km';
@@ -67,6 +99,26 @@ export function parseDurationStringSeconds(durationStr?: string): number {
   return Number.isFinite(parsed) ? Math.round(parsed) : 0;
 }
 
+export const LOW_BUDGET_PRESETS = [3000, 5000, 8000, 12000] as const;
+
+export type BudgetTier = 'ultra_budget' | 'budget' | 'moderate' | 'luxury';
+
+export function getBudgetTier(budgetINR: number, travellers: number, days: number): BudgetTier {
+  const safeTravellers = Math.max(1, Math.round(travellers || 1));
+  const safeDays = Math.max(1, Math.round(days || 1));
+  if (!Number.isFinite(budgetINR) || budgetINR <= 0) return 'budget';
+  const perPersonPerDay = budgetINR / (safeTravellers * safeDays);
+  if (perPersonPerDay <= 2000) return 'ultra_budget';
+  if (perPersonPerDay <= 4000) return 'budget';
+  if (perPersonPerDay <= 9000) return 'moderate';
+  return 'luxury';
+}
+
+export function isLowBudgetTrip(budgetINR: number, travellers: number, days: number): boolean {
+  const tier = getBudgetTier(budgetINR, travellers, days);
+  return tier === 'ultra_budget' || tier === 'budget';
+}
+
 export interface CostInput {
   distanceKm: number;
   days: number;
@@ -82,6 +134,9 @@ export function estimateTripCost(input: CostInput): ExpenseBreakdown {
   const roundTripKm = distanceKm * 2;
   const budgetINR = Math.max(0, Number.isFinite(input.budgetINR) ? input.budgetINR : 0);
   const nights = Math.max(1, days - 1);
+  const tier = getBudgetTier(budgetINR, travellers, days);
+  const ultraBudget = tier === 'ultra_budget';
+  const budgetFriendly = ultraBudget || tier === 'budget';
 
   // Per-km/per-ticket planning rates in INR (transparently documented in assumptions)
   let transport = 0;
@@ -89,26 +144,36 @@ export function estimateTripCost(input: CostInput): ExpenseBreakdown {
   switch (input.mode) {
     case 'Car': {
       const vehicles = Math.ceil(travellers / 5);
-      transport = Math.round(roundTripKm * 11.5 * vehicles);
-      modeAssumption = `Car fuel & tolls estimated at ₹11.5/km round-trip (${Math.round(roundTripKm)} km × ${vehicles} vehicle${vehicles > 1 ? 's' : ''}).`;
+      const ratePerKm = ultraBudget ? 9.5 : 11.5;
+      transport = Math.round(roundTripKm * ratePerKm * vehicles);
+      modeAssumption = `Car fuel & tolls estimated at ₹${ratePerKm}/km round-trip (${Math.round(roundTripKm)} km × ${vehicles} vehicle${vehicles > 1 ? 's' : ''}).`;
       break;
     }
     case 'Bike': {
       const bikes = Math.ceil(travellers / 2);
-      transport = Math.round(roundTripKm * 4.2 * bikes);
-      modeAssumption = `Bike fuel estimated at ₹4.2/km round-trip (${Math.round(roundTripKm)} km × ${bikes} bike${bikes > 1 ? 's' : ''}).`;
+      const ratePerKm = ultraBudget ? 3.5 : 4.2;
+      transport = Math.round(roundTripKm * ratePerKm * bikes);
+      modeAssumption = `Bike fuel estimated at ₹${ratePerKm}/km round-trip (${Math.round(roundTripKm)} km × ${bikes} bike${bikes > 1 ? 's' : ''}).`;
       break;
     }
     case 'Bus': {
-      const farePerPerson = Math.max(450, Math.round(roundTripKm * 2.1));
+      const rate = ultraBudget ? 1.4 : budgetFriendly ? 1.75 : 2.1;
+      const floor = ultraBudget ? 250 : 450;
+      const farePerPerson = Math.max(floor, Math.round(roundTripKm * rate));
       transport = farePerPerson * travellers;
-      modeAssumption = `Bus AC sleeper/semi-sleeper estimated at ₹${farePerPerson.toLocaleString('en-IN')}/person round-trip.`;
+      modeAssumption = ultraBudget
+        ? `Express/ordinary bus estimated at ₹${farePerPerson.toLocaleString('en-IN')}/person round-trip.`
+        : `Bus AC sleeper/semi-sleeper estimated at ₹${farePerPerson.toLocaleString('en-IN')}/person round-trip.`;
       break;
     }
     case 'Train': {
-      const farePerPerson = Math.max(550, Math.round(roundTripKm * 2.6));
+      const rate = ultraBudget ? 1.1 : budgetFriendly ? 1.6 : 2.6;
+      const floor = ultraBudget ? 220 : 550;
+      const farePerPerson = Math.max(floor, Math.round(roundTripKm * rate));
       transport = farePerPerson * travellers;
-      modeAssumption = `Train 3AC/chair car estimated at ₹${farePerPerson.toLocaleString('en-IN')}/person round-trip.`;
+      modeAssumption = ultraBudget
+        ? `Train sleeper/second class estimated at ₹${farePerPerson.toLocaleString('en-IN')}/person round-trip.`
+        : `Train 3AC/chair car estimated at ₹${farePerPerson.toLocaleString('en-IN')}/person round-trip.`;
       break;
     }
     case 'Flight': {
@@ -119,25 +184,51 @@ export function estimateTripCost(input: CostInput): ExpenseBreakdown {
     }
   }
 
-  // Scale tier to budget if provided, keeping realistic INR minimums
-  const perTravellerBudget = budgetINR > 0 ? budgetINR / travellers : 12000;
-  const tierFactor = perTravellerBudget >= 28000 ? 1.85 : perTravellerBudget >= 14000 ? 1.25 : 0.85;
+  let nightlyRate = 2400;
+  let dailyFoodPerPerson = 700;
+  let dailyActivityPerPerson = 550;
+  let dailyLocalTransitPerGroup = 500;
+  let stayLabel = 'Standard hotel';
+  let foodLabel = 'Local & casual dining';
+  let transitLabel = 'Local cabs & autos';
+
+  if (tier === 'ultra_budget') {
+    nightlyRate = 850;
+    dailyFoodPerPerson = 260;
+    dailyActivityPerPerson = 140;
+    dailyLocalTransitPerGroup = 180;
+    stayLabel = 'Budget lodge / hostel / guesthouse';
+    foodLabel = 'Budget tiffins, thalis & street food';
+    transitLabel = 'City bus, metro & shared auto';
+  } else if (tier === 'budget') {
+    nightlyRate = 1500;
+    dailyFoodPerPerson = 420;
+    dailyActivityPerPerson = 280;
+    dailyLocalTransitPerGroup = 300;
+    stayLabel = 'Clean budget hotel';
+    foodLabel = 'Affordable local eateries';
+    transitLabel = 'Metro, bus & autos';
+  } else if (tier === 'moderate') {
+    nightlyRate = 3000;
+    dailyFoodPerPerson = 875;
+    dailyActivityPerPerson = 690;
+    dailyLocalTransitPerGroup = 550;
+  } else {
+    nightlyRate = 4450;
+    dailyFoodPerPerson = 1300;
+    dailyActivityPerPerson = 1020;
+    dailyLocalTransitPerGroup = 750;
+    stayLabel = 'Upscale / boutique hotel';
+  }
 
   const rooms = Math.ceil(travellers / 2);
-  const nightlyRate = Math.round(2400 * tierFactor);
   const accommodation = nights * rooms * nightlyRate;
-
-  const dailyFoodPerPerson = Math.round(700 * tierFactor);
   const food = days * travellers * dailyFoodPerPerson;
-
-  const dailyActivityPerPerson = Math.round(550 * tierFactor);
   const activities = days * travellers * dailyActivityPerPerson;
-
-  const dailyLocalTransit = Math.round(500 * Math.ceil(travellers / 3));
-  const localTransit = days * dailyLocalTransit;
+  const localTransit = days * Math.round(dailyLocalTransitPerGroup * Math.ceil(travellers / 3));
 
   const subtotal = transport + accommodation + food + activities + localTransit;
-  const contingency = Math.round(subtotal * 0.1);
+  const contingency = Math.round(subtotal * (ultraBudget ? 0.05 : 0.1));
   const total = subtotal + contingency;
   const perPerson = Math.round(total / travellers);
   const withinBudget = budgetINR <= 0 || total <= budgetINR;
@@ -159,9 +250,9 @@ export function estimateTripCost(input: CostInput): ExpenseBreakdown {
       distanceKm > 0
         ? modeAssumption
         : `Round-trip distance was unavailable; intercity ${input.mode.toLowerCase()} estimate is baseline only.`,
-      `Accommodation: ${nights} night${nights > 1 ? 's' : ''} × ${rooms} room${rooms > 1 ? 's' : ''} at ₹${nightlyRate.toLocaleString('en-IN')}/night.`,
-      `Food & dining: ₹${dailyFoodPerPerson.toLocaleString('en-IN')}/person/day across ${days} day${days > 1 ? 's' : ''}.`,
-      'Includes a 10% contingency buffer for taxes, parking, or ticket variations.',
+      `${stayLabel}: ${nights} night${nights > 1 ? 's' : ''} × ${rooms} room${rooms > 1 ? 's' : ''} at ₹${nightlyRate.toLocaleString('en-IN')}/night.`,
+      `${foodLabel}: ₹${dailyFoodPerPerson.toLocaleString('en-IN')}/person/day across ${days} day${days > 1 ? 's' : ''}.`,
+      `${transitLabel}: ₹${dailyLocalTransitPerGroup.toLocaleString('en-IN')}/group/day plus ${ultraBudget ? '5%' : '10%'} contingency buffer.`,
     ],
   };
 }

@@ -14,6 +14,10 @@ import {
 } from 'lucide-react';
 import { useAutocompleteSuggestions } from '../hooks/useAutocompleteSuggestions';
 import {
+  calculateDaysBetween,
+  formatINR,
+  getBudgetTier,
+  LOW_BUDGET_PRESETS,
   TRANSPORT_MODES,
   TRAVEL_PREFERENCES,
   validateTripForm,
@@ -387,6 +391,77 @@ export function TripPlannerForm({
           </div>
         </div>
 
+        {/* Low-Budget Quick Presets */}
+        <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-xs font-medium text-neutral-600 dark:text-neutral-400">
+              Quick low budgets:
+            </span>
+            {LOW_BUDGET_PRESETS.map((amount) => {
+              const selected = form.budget === amount;
+              return (
+                <button
+                  key={amount}
+                  type="button"
+                  onClick={() => {
+                    setForm((p) => ({
+                      ...p,
+                      budget: amount,
+                      transportation:
+                        amount <= 8000 && p.transportation === 'Flight'
+                          ? 'Train'
+                          : p.transportation,
+                    }));
+                    if (errors.budget) setErrors((p) => ({ ...p, budget: '' }));
+                  }}
+                  className={`px-3 py-1.5 rounded-md border text-xs font-semibold tabular-nums transition-colors cursor-pointer ${
+                    selected
+                      ? 'bg-[#FF0000] border-[#FF0000] text-white'
+                      : 'bg-neutral-50 dark:bg-[#121212] border-neutral-300 dark:border-[#2E2E2E] text-neutral-800 dark:text-neutral-200 hover:border-[#FF0000]'
+                  }`}
+                >
+                  {formatINR(amount)}
+                </button>
+              );
+            })}
+            <button
+              type="button"
+              onClick={() => {
+                setForm((p) => ({
+                  ...p,
+                  budget: 5000,
+                  transportation: 'Train',
+                }));
+                if (errors.budget) setErrors((p) => ({ ...p, budget: '' }));
+              }}
+              className="px-3 py-1.5 rounded-md border border-[#FF0000]/50 bg-[#FF0000]/10 hover:bg-[#FF0000]/20 text-xs font-semibold text-[#DC0000] dark:text-[#FF4A4A] transition-colors cursor-pointer"
+            >
+              Ultra-Low Budget (₹5,000 + Train)
+            </button>
+          </div>
+          {form.budget >= 1000 && form.travellers >= 1 && (() => {
+            const days = calculateDaysBetween(form.startDate, form.returnDate);
+            const perPersonDay = Math.round(form.budget / (form.travellers * days));
+            const tier = getBudgetTier(form.budget, form.travellers, days);
+            const tierLabel =
+              tier === 'ultra_budget'
+                ? 'Ultra-Low Budget'
+                : tier === 'budget'
+                  ? 'Budget Friendly'
+                  : tier === 'moderate'
+                    ? 'Moderate'
+                    : 'Luxury';
+            return (
+              <p className="text-xs text-neutral-600 dark:text-neutral-400 tabular-nums">
+                ~{formatINR(perPersonDay)}/person/day ·{' '}
+                <span className={tier === 'ultra_budget' || tier === 'budget' ? 'font-semibold text-emerald-700 dark:text-emerald-400' : 'font-medium'}>
+                  {tierLabel}
+                </span>
+              </p>
+            );
+          })()}
+        </div>
+
         {/* Row 3: Travel Preferences */}
         <div>
           <span className="block text-sm font-medium text-neutral-800 dark:text-neutral-200 mb-2.5">
@@ -468,7 +543,7 @@ export function TripPlannerForm({
           <button
             type="submit"
             disabled={isGenerating}
-            className="inline-flex items-center justify-center gap-2 px-7 py-3 rounded-md bg-[#FF0000] hover:bg-[#D90000] disabled:opacity-60 text-white text-sm font-semibold whitespace-nowrap shrink-0 transition-colors cursor-pointer"
+            className="inline-flex items-center justify-center gap-2 px-7 py-3 rounded-xl bg-gradient-to-br from-[#FF2A2A] via-[#E60000] to-[#8F0000] text-white text-sm font-semibold whitespace-nowrap shrink-0 ring-1 ring-white/25 shadow-[0_6px_18px_-4px_rgba(255,0,0,0.6)] transition-all duration-200 hover:scale-105 hover:shadow-[0_8px_22px_-3px_rgba(255,0,0,0.75)] active:scale-95 disabled:opacity-60 disabled:hover:scale-100 cursor-pointer"
           >
             {isGenerating ? (
               <>
